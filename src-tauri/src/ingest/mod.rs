@@ -349,4 +349,55 @@ mod tests {
         assert!(!s.is_live, "extract catch-up must not mark History live");
         assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
     }
+
+    #[test]
+    fn stale_extract_epoch_reingests_tools_without_reviving() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-desktop");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "374523d6-7d6c-4da2-a5de-7d4de6d6f06b";
+        let path = projects.join(format!("{sid}.jsonl"));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("desktop-e2e-tools-slice.jsonl");
+        std::fs::copy(&fixture, &path).unwrap();
+
+        ingest_file(&store, &path).unwrap();
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        assert!(
+            detail.tools.len() >= 2,
+            "fresh ingest should store Bash/Read tools, got {}",
+            detail.tools.len()
+        );
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM events WHERE session_id = ?1 AND event_type = 'tool'",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET extract_epoch = 0, is_live = 0,
+                        last_ingested_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+        }
+        assert!(store.get_session_detail(sid).unwrap().unwrap().tools.is_empty());
+
+        ingest_file(&store, &path).unwrap();
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        assert!(
+            detail.tools.len() >= 2,
+            "epoch catch-up should restore tools, got {}",
+            detail.tools.len()
+        );
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(!s.is_live, "extract catch-up must not mark History live");
+        assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
+    }
 }

@@ -1,19 +1,23 @@
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_PLAYBACK_SPEED,
+  GANTT_KIND_LABEL,
+  GANTT_KINDS,
   PLAYBACK_SPEEDS,
-  TIMELINE_KIND_LABEL,
-  buildTimeline,
+  buildGanttBars,
+  buildPlayheadActivity,
+  buildUsageSeries,
   clampPlayhead,
   formatClock,
   formatDuration,
-  timelineBounds,
-  visibleCount,
+  sessionTimeBounds,
+  visibleGanttCount,
   type PlaybackSpeed,
-  type TimelineItem,
-  type TimelineKind,
 } from "../timeline";
 import type { SessionDetail } from "../types";
+import { TimelineActivityRow } from "./TimelineActivityRow";
+import { TimelineGantt } from "./TimelineGantt";
+import { TimelineUsageChart } from "./TimelineUsageChart";
 
 export function TimelineView({
   detail,
@@ -22,18 +26,20 @@ export function TimelineView({
   detail: SessionDetail;
   onBack: () => void;
 }) {
-  const items = useMemo(() => buildTimeline(detail), [detail]);
-  const bounds = useMemo(() => timelineBounds(items), [items]);
+  const bounds = useMemo(() => sessionTimeBounds(detail), [detail]);
   const startMs = bounds?.startMs ?? 0;
   const endMs = bounds?.endMs ?? 0;
   const spanMs = Math.max(0, endMs - startMs);
+  const usageSeries = useMemo(
+    () => (bounds ? buildUsageSeries(detail, startMs) : []),
+    [detail, bounds, startMs],
+  );
 
   const [playheadMs, setPlayheadMs] = useState(startMs);
   const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<PlaybackSpeed>(DEFAULT_PLAYBACK_SPEED);
   const lastTick = useRef<number | null>(null);
 
-  // Reset playhead when switching sessions / rebuilding timeline.
   useEffect(() => {
     setPlayheadMs(startMs);
     setPlaying(false);
@@ -69,8 +75,15 @@ export function TimelineView({
     return () => window.cancelAnimationFrame(raf);
   }, [playing, speed, onFrame]);
 
-  const shown = visibleCount(items, playheadMs);
-  const revealed = items.slice(0, shown);
+  const ganttBars = useMemo(
+    () => (bounds ? buildGanttBars(detail, playheadMs) : []),
+    [detail, bounds, playheadMs],
+  );
+  const activity = useMemo(
+    () => buildPlayheadActivity(detail, playheadMs),
+    [detail, playheadMs],
+  );
+  const shownGantt = visibleGanttCount(ganttBars, playheadMs);
   const progress = spanMs === 0 ? 1 : (playheadMs - startMs) / spanMs;
 
   function togglePlay() {
@@ -87,6 +100,12 @@ export function TimelineView({
     setPlayheadMs(clampPlayhead(startMs + value, startMs, endMs));
   }
 
+  function onSelectTime(timestampMs: number) {
+    setPlaying(false);
+    lastTick.current = null;
+    setPlayheadMs(clampPlayhead(timestampMs, startMs, endMs));
+  }
+
   const s = detail.session;
 
   return (
@@ -98,14 +117,15 @@ export function TimelineView({
         <p className="eyebrow">Timeline replay</p>
         <h1>{s.title || s.id.slice(0, 8)}</h1>
         <p className="timeline-lead">
-          Pure visualization of recorded events — prompts, skills, subagents, tokens, and context.
-          Does not drive Claude or change live-session restore.
+          Dense replay of token usage, assistant text, tools (with in-flight spans), skills, and
+          subagents. Playback is visualization only — it does not drive Claude or change live-session
+          restore. Rescan sessions to pick up new assistant-message ingest.
         </p>
       </header>
 
-      {items.length === 0 || !bounds ? (
+      {!bounds ? (
         <div className="panel">
-          <p className="muted pad">No in-scope timeline events with timestamps for this session.</p>
+          <p className="muted pad">No timestamped token samples or timeline events for this session.</p>
         </div>
       ) : (
         <>
@@ -130,8 +150,8 @@ export function TimelineView({
               <p className="timeline-clock">
                 <time dateTime={new Date(playheadMs).toISOString()}>{formatClock(playheadMs)}</time>
                 <span>
-                  {shown} / {items.length} · {formatDuration(playheadMs - startMs)} of{" "}
-                  {formatDuration(spanMs)}
+                  {shownGantt} / {ganttBars.length} markers · {formatDuration(playheadMs - startMs)}{" "}
+                  of {formatDuration(spanMs)}
                 </span>
               </p>
             </div>
@@ -146,82 +166,45 @@ export function TimelineView({
                 onChange={(e) => onScrub(Number(e.target.value))}
               />
             </label>
-            <ul className="timeline-legend" aria-label="Event types">
-              {(Object.keys(TIMELINE_KIND_LABEL) as TimelineKind[]).map((k) => (
+            <ul className="timeline-legend" aria-label="Gantt lanes">
+              {GANTT_KINDS.map((k) => (
                 <li key={k}>
                   <span className={`timeline-dot ${k}`} />
-                  {TIMELINE_KIND_LABEL[k]}
+                  {GANTT_KIND_LABEL[k]}
                 </li>
               ))}
             </ul>
           </section>
 
-          <section className="panel timeline-rail-wrap">
+          <TimelineActivityRow activity={activity} />
+
+          <section className="panel timeline-chart-panel">
             <header className="panel-head">
-              <h3>Session lane</h3>
-              <span>{formatDuration(spanMs)}</span>
+              <h3>Token & context usage</h3>
             </header>
-            <div className="timeline-rail" role="img" aria-label="Event markers along the session">
-              {items.map((item) => {
-                const left = spanMs === 0 ? 0 : ((item.timestampMs - startMs) / spanMs) * 100;
-                const active = item.timestampMs <= playheadMs;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className={`timeline-mark ${item.kind}${active ? " on" : ""}`}
-                    style={{ left: `${left}%` }}
-                    title={`${TIMELINE_KIND_LABEL[item.kind]}: ${item.summary}`}
-                    onClick={() => {
-                      setPlaying(false);
-                      setPlayheadMs(item.timestampMs);
-                    }}
-                  />
-                );
-              })}
-              <div
-                className="timeline-playhead"
-                style={{ left: `${progress * 100}%` }}
-                aria-hidden
+            <div className="chart-body">
+              <TimelineUsageChart
+                series={usageSeries}
+                playheadMs={playheadMs}
+                startMs={startMs}
+                spanMs={spanMs}
+                playing={playing}
               />
             </div>
           </section>
 
-          <section className="panel">
-            <header className="panel-head">
-              <h3>Revealed events</h3>
-              <span>{revealed.length}</span>
-            </header>
-            {revealed.length === 0 ? (
-              <p className="muted pad">Press play or scrub forward to reveal events.</p>
-            ) : (
-              <ol className="timeline-events">
-                {revealed
-                  .slice()
-                  .reverse()
-                  .map((item) => (
-                    <TimelineEventRow key={item.id} item={item} />
-                  ))}
-              </ol>
-            )}
+          <section className="panel timeline-gantt-wrap">
+            <TimelineGantt
+              bars={ganttBars}
+              startMs={startMs}
+              spanMs={spanMs}
+              playheadMs={playheadMs}
+              progress={progress}
+              onSelectTime={onSelectTime}
+            />
           </section>
         </>
       )}
     </div>
-  );
-}
-
-function TimelineEventRow({ item }: { item: TimelineItem }) {
-  return (
-    <li className={`timeline-event ${item.kind}`}>
-      <span className={`timeline-dot ${item.kind}`} aria-hidden />
-      <div>
-        <div className="timeline-event-meta">
-          <span className="timeline-event-kind">{TIMELINE_KIND_LABEL[item.kind]}</span>
-          <time>{formatClock(item.timestampMs)}</time>
-        </div>
-        <p>{item.summary}</p>
-      </div>
-    </li>
   );
 }

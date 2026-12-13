@@ -4,9 +4,17 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildGanttBars,
+  buildGanttItems,
+  buildPlayheadActivity,
   buildTimeline,
+  buildUsageSeries,
   clampPlayhead,
+  densifyUsageSeries,
+  interpolateUsageAt,
+  stepSmoothedPlayhead,
   parseTimestampMs,
+  sessionTimeBounds,
   timelineBounds,
   visibleCount,
   visibleThrough,
@@ -69,6 +77,7 @@ function detail(partial: Partial<SessionDetail> = {}): SessionDetail {
     subagents: [],
     compactions: [],
     tools: [],
+    assistantMessages: [],
     ...partial,
   };
 }
@@ -80,7 +89,7 @@ describe("timeline", () => {
     assert.equal(parseTimestampMs("not-a-date"), null);
   });
 
-  it("builds sorted in-scope items and skips scripts/system/compaction", () => {
+  it("builds sorted timeline items and skips scripts", () => {
     const items = buildTimeline(
       detail({
         events: [
@@ -139,12 +148,18 @@ describe("timeline", () => {
 
     assert.deepEqual(
       items.map((i) => i.kind),
-      ["user_prompt", "skill", "subagent", "context", "tokens"],
+      [
+        "system_prompt",
+        "user_prompt",
+        "skill",
+        "subagent",
+        "context",
+        "tokens",
+        "compaction",
+      ],
     );
     assert.equal(items.filter((i) => i.kind === "context").length, 1);
     assert.equal(items.filter((i) => i.kind === "tokens").length, 1);
-    assert.ok(!items.some((i) => (i.kind as string) === "system_prompt"));
-    assert.ok(!items.some((i) => (i.kind as string) === "compaction"));
     assert.ok(!items.some((i) => (i.kind as string) === "script"));
   });
 
@@ -198,5 +213,147 @@ describe("timeline", () => {
     );
     assert.equal(clampPlayhead(mid - 10_000_000, bounds.startMs, bounds.endMs), bounds.startMs);
     assert.equal(clampPlayhead(mid + 10_000_000, bounds.startMs, bounds.endMs), bounds.endMs);
+  });
+
+  it("builds gantt lanes without token/context rows", () => {
+    const gantt = buildGanttItems(
+      detail({
+        events: [
+          event({
+            id: 1,
+            eventType: "user_prompt",
+            summary: "a",
+            timestamp: "2026-01-01T00:00:00.000Z",
+          }),
+          event({
+            id: 2,
+            eventType: "tokens",
+            summary: "tok",
+            timestamp: "2026-01-01T00:00:01.000Z",
+          }),
+          event({
+            id: 3,
+            eventType: "skill",
+            summary: "skill",
+            timestamp: "2026-01-01T00:00:02.000Z",
+          }),
+        ],
+        tokenSeries: [
+          token({
+            messageId: "m1",
+            contextTokens: 10,
+            cumulativeOutput: 5,
+            timestamp: "2026-01-01T00:00:03.000Z",
+          }),
+        ],
+      }),
+    );
+    assert.deepEqual(
+      gantt.map((g) => g.kind),
+      ["user_prompt", "skill"],
+    );
+  });
+
+  it("session bounds span tokens and gantt events", () => {
+    const d = detail({
+      events: [
+        event({
+          id: 1,
+          eventType: "user_prompt",
+          summary: "a",
+          timestamp: "2026-01-01T00:01:00.000Z",
+        }),
+      ],
+      tokenSeries: [
+        token({
+          messageId: "m1",
+          contextTokens: 10,
+          cumulativeOutput: 5,
+          timestamp: "2026-01-01T00:00:00.000Z",
+        }),
+        token({
+          messageId: "m2",
+          contextTokens: 20,
+          cumulativeOutput: 15,
+          timestamp: "2026-01-01T00:02:00.000Z",
+        }),
+      ],
+    });
+    const bounds = sessionTimeBounds(d);
+    assert.ok(bounds);
+    assert.equal(bounds!.startMs, Date.parse("2026-01-01T00:00:00.000Z"));
+    assert.equal(bounds!.endMs, Date.parse("2026-01-01T00:02:00.000Z"));
+    const usage = buildUsageSeries(d, bounds!.startMs);
+    assert.equal(usage.length, 2);
+    assert.equal(usage[1].contextTokens, 20);
+    assert.equal(usage[1].offsetSec, 120);
+    assert.equal(usage[1].cumulativeInput, 0);
+
+    const mid = Date.parse("2026-01-01T00:01:00.000Z");
+    const lerp = interpolateUsageAt(usage, bounds!.startMs, mid);
+    assert.equal(lerp.contextTokens, 15);
+    assert.equal(lerp.cumulativeOutput, 10);
+
+    const dense = densifyUsageSeries(usage, bounds!.startMs, bounds!.endMs - bounds!.startMs, mid);
+    assert.ok(dense.length > 2);
+    assert.equal(dense[0].timestampMs, bounds!.startMs);
+    assert.equal(dense[dense.length - 1].timestampMs, mid);
+    const atSample = dense.find((p) => p.timestampMs === usage[0].timestampMs);
+    assert.ok(atSample);
+    assert.equal(atSample!.contextTokens, 10);
+  });
+
+  it("eases a displayed playhead toward the target", () => {
+    const mid = stepSmoothedPlayhead(0, 1000, 50, 80);
+    assert.ok(mid > 0 && mid < 1000);
+    assert.equal(stepSmoothedPlayhead(999.5, 1000, 16, 80), 1000);
+    const jump = stepSmoothedPlayhead(0, 10_000, 16, 95, 10_000);
+    const slow = stepSmoothedPlayhead(0, 10_000, 16, 95, 1_000_000);
+    assert.ok(jump > slow);
+  });
+
+  it("tool gantt bars span start to result and show in-flight at playhead", () => {
+    const d = detail({
+      events: [],
+      tools: [
+        event({
+          id: 10,
+          eventType: "tool",
+          summary: "Bash: npm test",
+          timestamp: "2026-01-01T00:00:01.000Z",
+          detailJson: JSON.stringify({
+            name: "Bash",
+            tool_use_id: "tu1",
+            result_timestamp: "2026-01-01T00:00:03.000Z",
+          }),
+        }),
+        event({
+          id: 11,
+          eventType: "tool",
+          summary: "Read: /tmp/x",
+          timestamp: "2026-01-01T00:00:04.000Z",
+          detailJson: JSON.stringify({ name: "Read", tool_use_id: "tu2" }),
+        }),
+      ],
+    });
+    const mid = Date.parse("2026-01-01T00:00:02.000Z");
+    const bars = buildGanttBars(d, mid);
+    const bash = bars.find((b) => b.summary.startsWith("Bash"));
+    assert.ok(bash);
+    assert.equal(bash!.endMs, Date.parse("2026-01-01T00:00:03.000Z"));
+
+    const activity = buildPlayheadActivity(d, mid);
+    assert.equal(activity.inFlightTools.length, 1);
+    assert.match(activity.headline, /Tool running/);
+
+    const late = Date.parse("2026-01-01T00:00:04.500Z");
+    const lateBars = buildGanttBars(d, late);
+    const read = lateBars.find((b) => b.summary.startsWith("Read"));
+    assert.ok(read);
+    assert.equal(read!.inFlight, true);
+    assert.equal(read!.endMs, late);
+
+    const bounds = sessionTimeBounds(d);
+    assert.equal(bounds!.endMs, Date.parse("2026-01-01T00:00:04.000Z"));
   });
 });

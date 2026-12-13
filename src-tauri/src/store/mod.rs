@@ -95,6 +95,7 @@ pub struct SessionDetail {
     pub subagents: Vec<SessionEvent>,
     pub compactions: Vec<SessionEvent>,
     pub tools: Vec<SessionEvent>,
+    pub assistant_messages: Vec<SessionEvent>,
 }
 
 #[derive(Clone)]
@@ -521,6 +522,7 @@ impl Store {
             subagents: filter("subagent"),
             compactions: filter("compaction"),
             tools: filter("tool"),
+            assistant_messages: filter("assistant_message"),
             events,
             token_series,
             model_costs,

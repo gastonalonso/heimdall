@@ -65,6 +65,7 @@ export type SessionDetail = {
   subagents: SessionEvent[];
   compactions: SessionEvent[];
   tools: SessionEvent[];
+  assistantMessages: SessionEvent[];
 };
 
 export type PathsInfo = {

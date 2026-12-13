@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Bump when extract coverage changes so already-ingested sessions re-read JSONL.
-/// Epoch 1: persist `cost-state` totals and per-model usage (prior DBs skipped those lines).
-pub const EXTRACT_EPOCH: i64 = 1;
+/// Epoch 1: `cost-state` totals and per-model usage.
+/// Epoch 2: general `tool` events + `assistant_message`.
+pub const EXTRACT_EPOCH: i64 = 2;
 
 #[derive(Debug, Clone, Default)]
 pub struct EventRow {
@@ -315,6 +316,26 @@ pub fn extract_session_delta(
                         }
                     }
                     if let Some(content) = &msg.content {
+                        if let Some(text) = content_text(content) {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() {
+                                delta.events.push(EventRow {
+                                    uuid: msg
+                                        .id
+                                        .as_ref()
+                                        .or(rec.uuid.as_ref())
+                                        .cloned(),
+                                    event_type: "assistant_message".into(),
+                                    timestamp: rec.timestamp.clone(),
+                                    summary: truncate(trimmed, 280),
+                                    detail_json: json!({
+                                        "message_id": msg.id,
+                                        "preview": truncate(trimmed, 520),
+                                    })
+                                    .to_string(),
+                                });
+                            }
+                        }
                         for block in tool_uses(content) {
                             let lname = block.name.to_lowercase();
                             let dedup_uuid = tool_dedup_uuid(&block, rec.uuid.as_ref());
@@ -625,6 +646,19 @@ mod tests {
         assert_eq!(read_detail.get("is_error").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(d.token_samples.len(), 2); // msg_1 once, msg_2 once
         assert_eq!(d.token_samples[0].context_tokens, 160);
+        assert_eq!(
+            d.events
+                .iter()
+                .filter(|e| e.event_type == "assistant_message")
+                .count(),
+            1
+        );
+        let assistant = d
+            .events
+            .iter()
+            .find(|e| e.event_type == "assistant_message")
+            .unwrap();
+        assert_eq!(assistant.summary, "ok");
     }
 
     #[test]
@@ -717,5 +751,41 @@ mod tests {
         assert_eq!(cost.models.len(), 1);
         assert_eq!(cost.models[0].model, "claude-opus-5-5");
         assert_eq!(cost.models[0].cache_read_tokens, 3);
+    }
+
+    #[test]
+    fn desktop_e2e_slice_emits_bash_and_read_tools() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("desktop-e2e-tools-slice.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+        let recs = parse_jsonl_lines(&lines);
+        let d = extract_session_delta("slice", "-desktop", &path, &recs);
+        let tools: Vec<_> = d
+            .events
+            .iter()
+            .filter(|e| e.event_type == "tool")
+            .map(|e| e.summary.as_str())
+            .collect();
+        assert!(
+            tools.iter().any(|s| s.starts_with("Bash:")),
+            "tools={tools:?}"
+        );
+        assert!(
+            tools.iter().any(|s| s.starts_with("Read:")),
+            "tools={tools:?}"
+        );
+        assert_eq!(
+            d.events
+                .iter()
+                .filter(|e| e.event_type == "skill")
+                .count(),
+            1
+        );
+        assert!(tools.iter().all(|s| d.events.iter().any(|e| {
+            e.event_type == "tool" && e.summary == *s && e.detail_json.contains("result_timestamp")
+        })));
     }
 }
