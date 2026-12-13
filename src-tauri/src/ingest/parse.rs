@@ -120,8 +120,22 @@ pub fn is_tool_result(record: &RawRecord) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ToolUseBlock {
+    pub id: Option<String>,
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolResultBlock {
+    pub tool_use_id: String,
+    pub is_error: bool,
+    pub content_preview: String,
+}
+
 /// Tool use blocks from an assistant message.
-pub fn tool_uses(content: &Value) -> Vec<(String, Value)> {
+pub fn tool_uses(content: &Value) -> Vec<ToolUseBlock> {
     let mut out = Vec::new();
     let Value::Array(blocks) = content else {
         return out;
@@ -135,10 +149,62 @@ pub fn tool_uses(content: &Value) -> Vec<(String, Value)> {
             .and_then(|n| n.as_str())
             .unwrap_or("")
             .to_string();
+        let id = b
+            .get("id")
+            .and_then(|n| n.as_str())
+            .map(|s| s.to_string());
         let input = b.get("input").cloned().unwrap_or(Value::Null);
-        out.push((name, input));
+        out.push(ToolUseBlock { id, name, input });
     }
     out
+}
+
+/// `tool_result` blocks from a user tool-result record.
+pub fn tool_results(record: &RawRecord) -> Vec<ToolResultBlock> {
+    let mut out = Vec::new();
+    let Some(msg) = &record.message else {
+        return out;
+    };
+    let Some(Value::Array(blocks)) = &msg.content else {
+        return out;
+    };
+    for b in blocks {
+        if b.get("type").and_then(|t| t.as_str()) != Some("tool_result") {
+            continue;
+        }
+        let Some(tool_use_id) = b.get("tool_use_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let is_error = b.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+        let content_preview = b
+            .get("content")
+            .map(|c| tool_result_content_preview(c))
+            .unwrap_or_default();
+        out.push(ToolResultBlock {
+            tool_use_id: tool_use_id.to_string(),
+            is_error,
+            content_preview,
+        });
+    }
+    out
+}
+
+fn tool_result_content_preview(content: &Value) -> String {
+    match content {
+        Value::String(s) => s.chars().take(240).collect(),
+        Value::Array(parts) => {
+            let mut text = String::new();
+            for p in parts {
+                if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                        text.push_str(t);
+                    }
+                }
+            }
+            text.chars().take(240).collect()
+        }
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -159,5 +225,25 @@ mod tests {
         assert!(!is_tool_result(&recs[0]));
         assert!(!is_tool_result(&recs[1]));
         assert!(is_tool_result(&recs[2]));
+    }
+
+    #[test]
+    fn tool_uses_keep_id_and_results_parse() {
+        let assistant = serde_json::json!([
+            {"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"ls"}},
+            {"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"/tmp/a"}}
+        ]);
+        let uses = tool_uses(&assistant);
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[0].id.as_deref(), Some("tu1"));
+        assert_eq!(uses[1].name, "Read");
+
+        let lines = vec![r#"{"type":"user","uuid":"c","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"fail"}]}}"#
+            .to_string()];
+        let recs = parse_jsonl_lines(&lines);
+        let results = tool_results(&recs[0]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].tool_use_id, "tu1");
+        assert!(results[0].is_error);
     }
 }

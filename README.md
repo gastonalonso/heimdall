@@ -67,7 +67,7 @@ Override with `HEIMDALL_DATA_DIR`.
 | Linux | `~/.local/share/heimdall/heimdall.db` |
 | macOS | `~/Library/Application Support/heimdall/heimdall.db` |
 
-SQLite tables: `sessions`, `events`, `token_samples`, `ingested_uuids`. Events cover `user_prompt`, `system_prompt`, `skill`, `subagent`, `compaction`, `tokens`, `title`.
+SQLite tables: `sessions`, `events`, `token_samples`, `ingested_uuids`. Events cover `user_prompt`, `system_prompt`, `skill`, `subagent`, `tool`, `compaction`, `tokens`, `title`.
 
 ## Fixture sample (no real Claude install)
 

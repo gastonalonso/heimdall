@@ -1,7 +1,9 @@
 //! Turn parsed records into a session delta for the durable store.
 
-use super::parse::{content_text, is_tool_result, tool_uses, RawRecord};
-use serde_json::json;
+use super::parse::{
+    content_text, is_tool_result, tool_results, tool_uses, RawRecord, ToolUseBlock,
+};
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -60,6 +62,8 @@ pub fn extract_session_delta(
     let mut counted_prompts: HashSet<String> = HashSet::new();
     // Token usage: one sample per message.id
     let mut seen_message_ids: HashSet<String> = HashSet::new();
+    // Join tool_result envelopes to tool_use events by tool_use_id.
+    let mut tool_event_index: HashMap<String, usize> = HashMap::new();
 
     for rec in records {
         if let Some(u) = &rec.uuid {
@@ -173,6 +177,22 @@ pub fn extract_session_delta(
                     continue;
                 }
                 if is_tool_result(rec) {
+                    for tr in tool_results(rec) {
+                        let patch = tool_result_patch(rec, &tr);
+                        if let Some(idx) = tool_event_index.get(&tr.tool_use_id).copied() {
+                            merge_tool_result(&mut delta.events[idx], &patch);
+                        } else {
+                            let mut row = EventRow {
+                                uuid: Some(tr.tool_use_id.clone()),
+                                event_type: "tool".into(),
+                                timestamp: rec.timestamp.clone(),
+                                summary: String::new(),
+                                detail_json: json!({ "tool_use_id": tr.tool_use_id }).to_string(),
+                            };
+                            merge_tool_result(&mut row, &patch);
+                            delta.events.push(row);
+                        }
+                    }
                     // Subagent completion metadata may live on toolUseResult.
                     if let Some(tur) = &rec.tool_use_result {
                         if let Some(agent_id) = tur.get("agentId").and_then(|v| v.as_str()) {
@@ -267,45 +287,69 @@ pub fn extract_session_delta(
                         }
                     }
                     if let Some(content) = &msg.content {
-                        for (name, input) in tool_uses(content) {
-                            let lname = name.to_lowercase();
+                        for block in tool_uses(content) {
+                            let lname = block.name.to_lowercase();
+                            let dedup_uuid = tool_dedup_uuid(&block, rec.uuid.as_ref());
                             if lname == "skill" || lname == "skills" {
-                                let skill_name = input
+                                let skill_name = block
+                                    .input
                                     .get("skill")
-                                    .or_else(|| input.get("name"))
+                                    .or_else(|| block.input.get("name"))
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or(&name);
+                                    .unwrap_or(&block.name);
                                 delta.events.push(EventRow {
-                                    uuid: rec.uuid.clone(),
+                                    uuid: dedup_uuid.clone(),
                                     event_type: "skill".into(),
                                     timestamp: rec.timestamp.clone(),
                                     summary: skill_name.to_string(),
-                                    detail_json: input.to_string(),
+                                    detail_json: skill_detail_json(&block),
                                 });
                             }
                             if lname == "agent" || lname == "task" || lname == "tasktool" {
-                                let desc = input
+                                let desc = block
+                                    .input
                                     .get("description")
-                                    .or_else(|| input.get("subagent_type"))
-                                    .or_else(|| input.get("prompt"))
+                                    .or_else(|| block.input.get("subagent_type"))
+                                    .or_else(|| block.input.get("prompt"))
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or(&name);
-                                let agent_type = input
+                                    .unwrap_or(&block.name);
+                                let agent_type = block
+                                    .input
                                     .get("subagent_type")
-                                    .or_else(|| input.get("agent_type"))
+                                    .or_else(|| block.input.get("agent_type"))
                                     .cloned()
                                     .unwrap_or(json!(null));
                                 delta.events.push(EventRow {
-                                    uuid: rec.uuid.clone(),
+                                    uuid: dedup_uuid.clone(),
                                     event_type: "subagent".into(),
                                     timestamp: rec.timestamp.clone(),
                                     summary: truncate(desc, 200),
                                     detail_json: json!({
-                                        "tool": name,
+                                        "tool_use_id": block.id,
+                                        "tool": block.name,
                                         "subagent_type": agent_type,
                                     })
                                     .to_string(),
                                 });
+                            }
+                            if !is_special_tool(&lname) {
+                                let idx = delta.events.len();
+                                let detail = general_tool_detail(&block);
+                                let summary = format!(
+                                    "{}: {}",
+                                    block.name,
+                                    summarize_tool_input(&block.name, &block.input)
+                                );
+                                delta.events.push(EventRow {
+                                    uuid: dedup_uuid.or_else(|| block.id.clone()),
+                                    event_type: "tool".into(),
+                                    timestamp: rec.timestamp.clone(),
+                                    summary: truncate(&summary, 280),
+                                    detail_json: detail.to_string(),
+                                });
+                                if let Some(id) = block.id.clone() {
+                                    tool_event_index.insert(id, idx);
+                                }
                             }
                         }
                     }
@@ -316,6 +360,136 @@ pub fn extract_session_delta(
     }
 
     delta
+}
+
+fn is_special_tool(lname: &str) -> bool {
+    matches!(
+        lname,
+        "skill" | "skills" | "agent" | "task" | "tasktool"
+    )
+}
+
+fn tool_dedup_uuid(block: &ToolUseBlock, record_uuid: Option<&String>) -> Option<String> {
+    block
+        .id
+        .clone()
+        .or_else(|| record_uuid.cloned())
+}
+
+fn skill_detail_json(block: &ToolUseBlock) -> String {
+    let mut obj = serde_json::Map::new();
+    if let Some(id) = &block.id {
+        obj.insert("tool_use_id".into(), json!(id));
+    }
+    if let Value::Object(input) = &block.input {
+        for (k, v) in input {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(obj).to_string()
+}
+
+fn general_tool_detail(block: &ToolUseBlock) -> Value {
+    json!({
+        "name": block.name,
+        "tool_use_id": block.id,
+        "input": compact_tool_input(&block.name, &block.input),
+    })
+}
+
+fn compact_tool_input(name: &str, input: &Value) -> Value {
+    let lname = name.to_lowercase();
+    let pick = |keys: &[&str]| {
+        let mut obj = serde_json::Map::new();
+        if let Value::Object(map) = input {
+            for k in keys {
+                if let Some(v) = map.get(*k) {
+                    obj.insert((*k).to_string(), v.clone());
+                }
+            }
+        }
+        Value::Object(obj)
+    };
+    match lname.as_str() {
+        "bash" => pick(&["command", "description"]),
+        "read" | "write" | "edit" | "notebookedit" => {
+            pick(&["file_path", "path", "notebook_path"])
+        }
+        "grep" => pick(&["pattern", "path", "glob"]),
+        "glob" => pick(&["pattern", "path"]),
+        "webfetch" => pick(&["url"]),
+        _ => {
+            if let Value::Object(map) = input {
+                let mut obj = serde_json::Map::new();
+                for (k, v) in map.iter().take(6) {
+                    obj.insert(k.clone(), v.clone());
+                }
+                Value::Object(obj)
+            } else {
+                input.clone()
+            }
+        }
+    }
+}
+
+fn summarize_tool_input(name: &str, input: &Value) -> String {
+    let compact = compact_tool_input(name, input);
+    if let Value::Object(ref map) = compact {
+        for key in ["command", "file_path", "path", "pattern", "url", "description"] {
+            if let Some(v) = map.get(key) {
+                if let Some(s) = v.as_str() {
+                    return truncate(s, 160);
+                }
+            }
+        }
+        if let Some((_, v)) = map.iter().next() {
+            if let Some(s) = v.as_str() {
+                return truncate(s, 160);
+            }
+        }
+    }
+    truncate(&compact.to_string(), 160)
+}
+
+fn tool_result_patch(rec: &RawRecord, tr: &super::parse::ToolResultBlock) -> Value {
+    let mut patch = json!({
+        "result_timestamp": rec.timestamp,
+        "is_error": tr.is_error,
+        "result_preview": tr.content_preview,
+    });
+    if let Some(tur) = &rec.tool_use_result {
+        if tur.is_string() {
+            if let Some(s) = tur.as_str() {
+                patch["tool_use_result_preview"] = json!(truncate(s, 240));
+            }
+        } else if tur.is_object() {
+            patch["tool_use_result"] = json!({
+                "agentId": tur.get("agentId"),
+                "interrupted": tur.get("interrupted"),
+            });
+            if let Some(stderr) = tur.get("stderr").and_then(|v| v.as_str()) {
+                patch["stderr_preview"] = json!(truncate(stderr, 200));
+            }
+        }
+    }
+    patch
+}
+
+fn merge_tool_result(event: &mut EventRow, patch: &Value) {
+    let mut detail = serde_json::from_str::<Value>(&event.detail_json).unwrap_or(json!({}));
+    if let Value::Object(ref mut map) = detail {
+        if let Value::Object(patch_map) = patch {
+            for (k, v) in patch_map {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    event.detail_json = detail.to_string();
+    if let Some(preview) = patch.get("result_preview").and_then(|v| v.as_str()) {
+        if !preview.is_empty() && patch.get("is_error").and_then(|v| v.as_bool()) == Some(true) {
+            event.summary = format!("{} (error)", event.summary.trim_end_matches(" (error)"));
+        }
+    }
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -330,6 +504,7 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::ingest::parse::parse_jsonl_lines;
+    use serde_json::Value;
     use std::path::Path;
 
     #[test]
@@ -341,6 +516,9 @@ mod tests {
             r#"{"type":"assistant","uuid":"m1","timestamp":"2026-01-01T00:00:02Z","sessionId":"s1","message":{"id":"msg_1","model":"claude-sonnet","content":[{"type":"tool_use","name":"Skill","input":{"skill":"planner"}}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":10}}}"#.into(),
             r#"{"type":"assistant","uuid":"m2","timestamp":"2026-01-01T00:00:03Z","sessionId":"s1","message":{"id":"msg_1","model":"claude-sonnet","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":50,"cache_creation_input_tokens":10}}}"#.into(),
             r#"{"type":"assistant","uuid":"m3","timestamp":"2026-01-01T00:00:04Z","sessionId":"s1","message":{"id":"msg_2","model":"claude-sonnet","content":[{"type":"tool_use","name":"Agent","input":{"description":"Explore repo","subagent_type":"Explore"}}],"usage":{"input_tokens":200,"output_tokens":30,"cache_read_input_tokens":80,"cache_creation_input_tokens":0}}}"#.into(),
+            r#"{"type":"assistant","uuid":"m4","timestamp":"2026-01-01T00:00:04.100Z","sessionId":"s1","message":{"id":"msg_3","model":"claude-sonnet","content":[{"type":"tool_use","id":"toolu_bash","name":"Bash","input":{"command":"npm test"}},{"type":"tool_use","id":"toolu_read","name":"Read","input":{"file_path":"/tmp/x"}}]}}"#.into(),
+            r#"{"type":"user","uuid":"m5","timestamp":"2026-01-01T00:00:04.500Z","sessionId":"s1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bash","content":"ok"}]}}"#.into(),
+            r#"{"type":"user","uuid":"m6","timestamp":"2026-01-01T00:00:04.800Z","sessionId":"s1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read","is_error":true,"content":"ENOENT"}]}}"#.into(),
             r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","timestamp":"2026-01-01T00:00:05Z","sessionId":"s1","compactMetadata":{"trigger":"auto"}}"#.into(),
         ];
         let recs = parse_jsonl_lines(&lines);
@@ -374,7 +552,40 @@ mod tests {
                 .count(),
             1
         );
+        let tools: Vec<_> = d.events.iter().filter(|e| e.event_type == "tool").collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].uuid.as_deref(), Some("toolu_bash"));
+        assert_eq!(tools[1].uuid.as_deref(), Some("toolu_read"));
+        let bash_detail: Value = serde_json::from_str(&tools[0].detail_json).unwrap();
+        assert_eq!(bash_detail.get("result_preview").and_then(|v| v.as_str()), Some("ok"));
+        let read_detail: Value = serde_json::from_str(&tools[1].detail_json).unwrap();
+        assert_eq!(read_detail.get("is_error").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(d.token_samples.len(), 2); // msg_1 once, msg_2 once
         assert_eq!(d.token_samples[0].context_tokens, 160);
+    }
+
+    #[test]
+    fn tool_result_only_delta_merges_into_existing_uuid() {
+        use crate::ingest::parse::parse_jsonl_lines;
+        use crate::store::Store;
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let lines1 = vec![r#"{"type":"assistant","uuid":"a1","sessionId":"s2","timestamp":"2026-01-01T00:00:01Z","message":{"content":[{"type":"tool_use","id":"toolu_x","name":"Grep","input":{"pattern":"foo"}}]}}"#.to_string()];
+        let d1 = extract_session_delta("s2", "-t", Path::new("/tmp/s2.jsonl"), &parse_jsonl_lines(&lines1));
+        store.apply_delta(&d1, 100).unwrap();
+
+        let lines2 = vec![r#"{"type":"user","uuid":"u1","sessionId":"s2","timestamp":"2026-01-01T00:00:02Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_x","content":"match"}]}}"#.to_string()];
+        let d2 = extract_session_delta("s2", "-t", Path::new("/tmp/s2.jsonl"), &parse_jsonl_lines(&lines2));
+        store.apply_delta(&d2, 200).unwrap();
+
+        let detail = store.get_session_detail("s2").unwrap().unwrap();
+        assert_eq!(detail.tools.len(), 1);
+        let detail_json: Value = serde_json::from_str(&detail.tools[0].detail_json).unwrap();
+        assert_eq!(
+            detail_json.get("result_preview").and_then(|v| v.as_str()),
+            Some("match")
+        );
     }
 }

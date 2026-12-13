@@ -142,6 +142,10 @@ mod tests {
         assert!(!detail.subagents.is_empty());
         assert_eq!(detail.compactions.len(), 1);
         assert_eq!(detail.token_series.len(), 4);
+        assert!(
+            detail.tools.iter().any(|t| t.summary.contains("Bash")),
+            "expected general tool events in fixture"
+        );
     }
 
     #[test]

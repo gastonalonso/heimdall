@@ -6,6 +6,7 @@ use crate::ingest::SessionDelta;
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -75,6 +76,7 @@ pub struct SessionDetail {
     pub skills: Vec<SessionEvent>,
     pub subagents: Vec<SessionEvent>,
     pub compactions: Vec<SessionEvent>,
+    pub tools: Vec<SessionEvent>,
 }
 
 #[derive(Clone)]
@@ -187,18 +189,43 @@ impl Store {
         }
 
         for ev in &delta.events {
-            // Dedup: prefer uuid+event_type; for token events without stable uuid reuse message detail.
+            // Dedup: uuid+event_type for most rows; tool rows use tool_use_id as uuid and merge results.
             if let Some(uuid) = &ev.uuid {
-                let already: bool = tx
-                    .query_row(
-                        "SELECT 1 FROM events WHERE session_id = ?1 AND uuid = ?2 AND event_type = ?3",
-                        params![delta.session_id, uuid, ev.event_type],
-                        |_| Ok(true),
-                    )
-                    .optional()?
-                    .unwrap_or(false);
-                if already {
-                    continue;
+                if ev.event_type == "tool" {
+                    let existing: Option<(i64, String, String, Option<String>)> = tx
+                        .query_row(
+                            "SELECT id, summary, detail_json, timestamp FROM events
+                             WHERE session_id = ?1 AND uuid = ?2 AND event_type = 'tool'",
+                            params![delta.session_id, uuid],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        )
+                        .optional()?;
+                    if let Some((row_id, summary, detail_json, ts)) = existing {
+                        let merged = merge_detail_json(&detail_json, &ev.detail_json);
+                        let new_summary = if ev.summary.is_empty() {
+                            summary
+                        } else {
+                            ev.summary.clone()
+                        };
+                        let new_ts = ev.timestamp.clone().or(ts);
+                        tx.execute(
+                            "UPDATE events SET summary = ?1, detail_json = ?2, timestamp = ?3 WHERE id = ?4",
+                            params![new_summary, merged, new_ts, row_id],
+                        )?;
+                        continue;
+                    }
+                } else {
+                    let already: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM events WHERE session_id = ?1 AND uuid = ?2 AND event_type = ?3",
+                            params![delta.session_id, uuid, ev.event_type],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+                    if already {
+                        continue;
+                    }
                 }
                 tx.execute(
                     "INSERT INTO events (session_id, uuid, event_type, timestamp, summary, detail_json)
@@ -446,10 +473,22 @@ impl Store {
             skills: filter("skill"),
             subagents: filter("subagent"),
             compactions: filter("compaction"),
+            tools: filter("tool"),
             events,
             token_series,
         }))
     }
+}
+
+fn merge_detail_json(existing: &str, incoming: &str) -> String {
+    let mut base = serde_json::from_str::<Value>(existing).unwrap_or(Value::Object(Default::default()));
+    let patch = serde_json::from_str::<Value>(incoming).unwrap_or(Value::Object(Default::default()));
+    if let (Value::Object(ref mut base_map), Value::Object(patch_map)) = (&mut base, patch) {
+        for (k, v) in patch_map {
+            base_map.insert(k, v);
+        }
+    }
+    base.to_string()
 }
 
 fn refresh_aggregates(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<(), StoreError> {

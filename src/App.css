@@ -688,6 +688,11 @@ code {
   margin-bottom: 0.2rem;
 }
 
+.event-list .tool-status {
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
 .event-list p {
   margin: 0;
   font-size: 0.86rem;

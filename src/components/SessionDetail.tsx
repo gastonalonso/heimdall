@@ -1,7 +1,29 @@
 import type { SessionDetail as Detail, SessionEvent } from "../types";
 import { ContextChart, TokenChart } from "./MetricChart";
 
-function EventList({ title, items }: { title: string; items: SessionEvent[] }) {
+function toolStatus(detailJson: string): string | null {
+  try {
+    const detail = JSON.parse(detailJson) as {
+      is_error?: boolean;
+      result_timestamp?: string;
+    };
+    if (detail.is_error === true) return "error";
+    if (detail.result_timestamp) return "done";
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function EventList({
+  title,
+  items,
+  showToolStatus = false,
+}: {
+  title: string;
+  items: SessionEvent[];
+  showToolStatus?: boolean;
+}) {
   return (
     <section className="panel">
       <header className="panel-head">
@@ -12,12 +34,18 @@ function EventList({ title, items }: { title: string; items: SessionEvent[] }) {
         <p className="muted pad">None recorded.</p>
       ) : (
         <ul className="event-list">
-          {items.map((e) => (
-            <li key={e.id}>
-              <time>{e.timestamp ? new Date(e.timestamp).toLocaleString() : "—"}</time>
-              <p>{e.summary}</p>
-            </li>
-          ))}
+          {items.map((e) => {
+            const status = showToolStatus ? toolStatus(e.detailJson) : null;
+            return (
+              <li key={e.id}>
+                <time>{e.timestamp ? new Date(e.timestamp).toLocaleString() : "—"}</time>
+                <p>
+                  {e.summary || "Tool"}
+                  {status ? <span className="tool-status"> · {status}</span> : null}
+                </p>
+              </li>
+            );
+          })}
         </ul>
       )}
     </section>
@@ -99,6 +127,7 @@ export function SessionDetailView({ detail }: { detail: Detail }) {
         <EventList title="User prompts" items={detail.userPrompts} />
         <EventList title="Skills invoked" items={detail.skills} />
         <EventList title="Subagents spawned" items={detail.subagents} />
+        <EventList title="Tools invoked" items={detail.tools} showToolStatus />
       </div>
     </div>
   );
