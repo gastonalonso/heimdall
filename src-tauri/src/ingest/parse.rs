@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize)]
 #[allow(dead_code)]
@@ -39,6 +40,27 @@ pub struct RawRecord {
     pub tool_use_result: Option<Value>,
     #[serde(default)]
     pub content: Option<Value>,
+    #[serde(rename = "totalCostUSD")]
+    pub total_cost_usd: Option<f64>,
+    #[serde(rename = "hasUnknownModelCost")]
+    pub has_unknown_model_cost: Option<bool>,
+    #[serde(default, rename = "modelUsage")]
+    pub model_usage: HashMap<String, ModelUsage>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub thinking_tokens: Option<i64>,
+    pub cache_read_input_tokens: Option<i64>,
+    pub cache_creation_input_tokens: Option<i64>,
+    pub cache_creation_ephemeral5m_input_tokens: Option<i64>,
+    pub cache_creation_ephemeral1h_input_tokens: Option<i64>,
+    pub web_search_requests: Option<i64>,
+    #[serde(rename = "costUSD")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

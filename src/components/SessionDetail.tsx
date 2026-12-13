@@ -1,5 +1,72 @@
-import type { SessionDetail as Detail, SessionEvent } from "../types";
+import type { ModelCost, SessionDetail as Detail, SessionEvent } from "../types";
 import { ContextChart, TokenChart } from "./MetricChart";
+
+const usd = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+function formatUsd(value: number | null | undefined): string {
+  if (value == null || Number.isNaN(value)) return "—";
+  return usd.format(value);
+}
+
+function formatTokens(value: number): string {
+  return value.toLocaleString();
+}
+
+function CostTable({ models }: { models: ModelCost[] }) {
+  const showTtl = models.some(
+    (m) => m.cacheCreation5mTokens > 0 || m.cacheCreation1hTokens > 0,
+  );
+  const showThinking = models.some((m) => m.thinkingTokens > 0);
+  return (
+    <section className="panel cost-panel">
+      <header className="panel-head">
+        <h3>Cost by model</h3>
+        <span>{models.length}</span>
+      </header>
+      {models.length === 0 ? (
+        <p className="muted pad">No cost-state recorded for this session.</p>
+      ) : (
+        <div className="cost-table-wrap">
+          <table className="cost-table">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Cost</th>
+                <th>Input</th>
+                <th>Output</th>
+                {showThinking ? <th>Thinking</th> : null}
+                <th>Cache read</th>
+                <th>Cache write</th>
+                {showTtl ? <th>Cache 5m</th> : null}
+                {showTtl ? <th>Cache 1h</th> : null}
+              </tr>
+            </thead>
+            <tbody>
+              {models.map((m) => (
+                <tr key={m.model}>
+                  <td className="cost-model">{m.model}</td>
+                  <td>{formatUsd(m.costUsd)}</td>
+                  <td>{formatTokens(m.inputTokens)}</td>
+                  <td>{formatTokens(m.outputTokens)}</td>
+                  {showThinking ? <td>{formatTokens(m.thinkingTokens)}</td> : null}
+                  <td>{formatTokens(m.cacheReadTokens)}</td>
+                  <td>{formatTokens(m.cacheCreationTokens)}</td>
+                  {showTtl ? <td>{formatTokens(m.cacheCreation5mTokens)}</td> : null}
+                  {showTtl ? <td>{formatTokens(m.cacheCreation1hTokens)}</td> : null}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
 
 function toolStatus(detailJson: string): string | null {
   try {
@@ -84,6 +151,10 @@ export function SessionDetailView({ detail }: { detail: Detail }) {
             <dd>{s.compactionCount}</dd>
           </div>
           <div>
+            <dt>Cost</dt>
+            <dd>{formatUsd(s.totalCostUsd)}</dd>
+          </div>
+          <div>
             <dt>Output tokens</dt>
             <dd>{s.totalOutputTokens.toLocaleString()}</dd>
           </div>
@@ -93,6 +164,14 @@ export function SessionDetailView({ detail }: { detail: Detail }) {
           </div>
         </dl>
       </header>
+
+      {s.hasUnknownModelCost ? (
+        <p className="muted pad cost-unknown">
+          Claude marked this snapshot as having unknown model cost.
+        </p>
+      ) : null}
+
+      <CostTable models={detail.modelCosts ?? []} />
 
       <div className="charts">
         <section className="panel">

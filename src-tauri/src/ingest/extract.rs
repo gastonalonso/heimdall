@@ -7,6 +7,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Bump when extract coverage changes so already-ingested sessions re-read JSONL.
+/// Epoch 1: persist `cost-state` totals and per-model usage (prior DBs skipped those lines).
+pub const EXTRACT_EPOCH: i64 = 1;
+
 #[derive(Debug, Clone, Default)]
 pub struct EventRow {
     pub uuid: Option<String>,
@@ -42,6 +46,29 @@ pub struct SessionDelta {
     pub events: Vec<EventRow>,
     pub token_samples: Vec<TokenSample>,
     pub seen_uuids: Vec<String>,
+    pub extract_epoch: i64,
+    pub cost: Option<CostSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CostSnapshot {
+    pub total_cost_usd: f64,
+    pub has_unknown_model_cost: bool,
+    pub models: Vec<CostModelSnapshot>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CostModelSnapshot {
+    pub model: String,
+    pub cost_usd: f64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub thinking_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cache_creation_5m_tokens: i64,
+    pub cache_creation_1h_tokens: i64,
+    pub web_search_requests: i64,
 }
 
 pub fn extract_session_delta(
@@ -54,6 +81,7 @@ pub fn extract_session_delta(
         session_id: session_id.to_string(),
         project_slug: project_slug.to_string(),
         source_path: path.display().to_string(),
+        extract_epoch: EXTRACT_EPOCH,
         ..Default::default()
     };
 
@@ -355,6 +383,41 @@ pub fn extract_session_delta(
                     }
                 }
             }
+            "cost-state" => {
+                if let Some(total) = rec.total_cost_usd {
+                    let mut models: Vec<CostModelSnapshot> = rec
+                        .model_usage
+                        .iter()
+                        .map(|(model, usage)| CostModelSnapshot {
+                            model: model.clone(),
+                            cost_usd: usage.cost_usd.unwrap_or(0.0),
+                            input_tokens: usage.input_tokens.unwrap_or(0),
+                            output_tokens: usage.output_tokens.unwrap_or(0),
+                            thinking_tokens: usage.thinking_tokens.unwrap_or(0),
+                            cache_read_tokens: usage.cache_read_input_tokens.unwrap_or(0),
+                            cache_creation_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
+                            cache_creation_5m_tokens: usage
+                                .cache_creation_ephemeral5m_input_tokens
+                                .unwrap_or(0),
+                            cache_creation_1h_tokens: usage
+                                .cache_creation_ephemeral1h_input_tokens
+                                .unwrap_or(0),
+                            web_search_requests: usage.web_search_requests.unwrap_or(0),
+                        })
+                        .collect();
+                    models.sort_by(|a, b| {
+                        b.cost_usd
+                            .partial_cmp(&a.cost_usd)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.model.cmp(&b.model))
+                    });
+                    delta.cost = Some(CostSnapshot {
+                        total_cost_usd: total,
+                        has_unknown_model_cost: rec.has_unknown_model_cost.unwrap_or(false),
+                        models,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -587,5 +650,72 @@ mod tests {
             detail_json.get("result_preview").and_then(|v| v.as_str()),
             Some("match")
         );
+    }
+
+    #[test]
+    fn latest_cost_state_from_fixture_slice() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("cost-state-slice.jsonl");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<String> = text.lines().map(|s| s.to_string()).collect();
+        let recs = parse_jsonl_lines(&lines);
+        assert_eq!(
+            recs.iter()
+                .filter(|r| r.record_type == "cost-state")
+                .count(),
+            2,
+            "slice should keep both parent cost-state snapshots"
+        );
+        let d = extract_session_delta(
+            "374523d6-7d6c-4da2-a5de-7d4de6d6f06b",
+            "-slice",
+            &path,
+            &recs,
+        );
+        let cost = d.cost.expect("cost-state should not be dropped");
+        assert!((cost.total_cost_usd - 516.9032497999988).abs() < 1e-9);
+        assert!(!cost.has_unknown_model_cost);
+        assert_eq!(
+            cost.models
+                .iter()
+                .map(|m| m.model.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"]
+        );
+        let opus = &cost.models[0];
+        assert!((opus.cost_usd - 496.2219903999997).abs() < 1e-9);
+        assert_eq!(opus.cache_read_tokens, 1_063_089_107);
+        assert_eq!(opus.cache_creation_tokens, 38_957_964);
+        assert_eq!(opus.cache_creation_5m_tokens, 35_811_665);
+        assert_eq!(opus.cache_creation_1h_tokens, 3_146_299);
+        let haiku = cost
+            .models
+            .iter()
+            .find(|m| m.model == "claude-haiku-5-5")
+            .unwrap();
+        assert_eq!(haiku.cache_read_tokens, 0);
+        assert!((haiku.cost_usd - 0.10347099999999991).abs() < 1e-9);
+    }
+
+    #[test]
+    fn later_cost_state_overwrites_earlier() {
+        let lines = vec![
+            r#"{"type":"cost-state","totalCostUSD":1.25,"hasUnknownModelCost":false,"modelUsage":{"claude-haiku-5-5":{"costUSD":1.25,"inputTokens":10}}}"#.to_string(),
+            r#"{"type":"cost-state","totalCostUSD":9.5,"hasUnknownModelCost":true,"modelUsage":{"claude-opus-5-5":{"costUSD":9.5,"inputTokens":20,"cacheReadInputTokens":3}}}"#.to_string(),
+        ];
+        let d = extract_session_delta(
+            "s-cost",
+            "-t",
+            Path::new("/tmp/s.jsonl"),
+            &parse_jsonl_lines(&lines),
+        );
+        let cost = d.cost.unwrap();
+        assert_eq!(cost.total_cost_usd, 9.5);
+        assert!(cost.has_unknown_model_cost);
+        assert_eq!(cost.models.len(), 1);
+        assert_eq!(cost.models[0].model, "claude-opus-5-5");
+        assert_eq!(cost.models[0].cache_read_tokens, 3);
     }
 }

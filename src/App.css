@@ -655,6 +655,53 @@ code {
   margin: 0;
 }
 
+.cost-panel {
+  margin-bottom: 1rem;
+}
+
+.cost-unknown {
+  margin: -0.5rem 0 1rem;
+  padding-left: 0;
+}
+
+.cost-table-wrap {
+  overflow-x: auto;
+  padding: 0 0.75rem 0.85rem;
+}
+
+.cost-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cost-table th,
+.cost-table td {
+  text-align: right;
+  padding: 0.4rem 0.45rem;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.cost-table th:first-child,
+.cost-table td:first-child {
+  text-align: left;
+}
+
+.cost-table th {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.cost-model {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
 .compaction-note {
   margin: 0;
   padding: 0 1rem 0.85rem;

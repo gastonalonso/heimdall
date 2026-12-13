@@ -38,6 +38,8 @@ pub struct SessionSummary {
     pub total_output_tokens: i64,
     pub total_cache_read_tokens: i64,
     pub total_cache_creation_tokens: i64,
+    pub total_cost_usd: Option<f64>,
+    pub has_unknown_model_cost: bool,
     pub source_path: String,
 }
 
@@ -67,10 +69,26 @@ pub struct TokenPoint {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ModelCost {
+    pub model: String,
+    pub cost_usd: f64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub thinking_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub cache_creation_5m_tokens: i64,
+    pub cache_creation_1h_tokens: i64,
+    pub web_search_requests: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionDetail {
     pub session: SessionSummary,
     pub events: Vec<SessionEvent>,
     pub token_series: Vec<TokenPoint>,
+    pub model_costs: Vec<ModelCost>,
     pub system_prompts: Vec<SessionEvent>,
     pub user_prompts: Vec<SessionEvent>,
     pub skills: Vec<SessionEvent>,
@@ -95,6 +113,18 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    pub fn extract_epoch(&self, session_id: &str) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock();
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT extract_epoch FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v)
     }
 
     pub fn byte_offset(&self, session_id: &str) -> Result<Option<u64>, StoreError> {
@@ -132,8 +162,21 @@ impl Store {
     }
 
     pub fn apply_delta(&self, delta: &SessionDelta, byte_offset: u64) -> Result<(), StoreError> {
+        self.apply_delta_with_activity(delta, byte_offset, true)
+    }
+
+    /// Persist a session delta. When `touch_live` is false (extract-epoch catch-up),
+    /// preserve `is_live` / `last_ingested_at` so History sessions are not revived.
+    pub fn apply_delta_with_activity(
+        &self,
+        delta: &SessionDelta,
+        byte_offset: u64,
+        touch_live: bool,
+    ) -> Result<(), StoreError> {
         let conn = self.conn.lock();
         let tx = conn.unchecked_transaction()?;
+        let live_flag: i64 = if touch_live { 1 } else { 0 };
+        let epoch = delta.extract_epoch;
 
         // Filter events/tokens to uuids / message ids not yet stored when offset > 0.
         // On full re-read (offset rewind handled by caller resetting file), we upsert.
@@ -141,8 +184,9 @@ impl Store {
         tx.execute(
             "INSERT INTO sessions (
                 id, project_slug, cwd, title, custom_title, ai_title, source_path,
-                started_at, ended_at, last_ingested_at, byte_offset, is_live, model, git_branch
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), ?10, 1, ?11, ?12)
+                started_at, ended_at, last_ingested_at, byte_offset, is_live, model, git_branch,
+                extract_epoch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                project_slug = excluded.project_slug,
                cwd = COALESCE(excluded.cwd, sessions.cwd),
@@ -156,11 +200,18 @@ impl Store {
                source_path = excluded.source_path,
                started_at = COALESCE(sessions.started_at, excluded.started_at),
                ended_at = COALESCE(excluded.ended_at, sessions.ended_at),
-               last_ingested_at = excluded.last_ingested_at,
+               last_ingested_at = CASE
+                 WHEN ?11 = 1 THEN excluded.last_ingested_at
+                 ELSE sessions.last_ingested_at
+               END,
                byte_offset = excluded.byte_offset,
-               is_live = 1,
+               is_live = CASE
+                 WHEN ?11 = 1 THEN 1
+                 ELSE sessions.is_live
+               END,
                model = COALESCE(excluded.model, sessions.model),
-               git_branch = COALESCE(excluded.git_branch, sessions.git_branch)",
+               git_branch = COALESCE(excluded.git_branch, sessions.git_branch),
+               extract_epoch = excluded.extract_epoch",
             params![
                 delta.session_id,
                 delta.project_slug,
@@ -176,10 +227,16 @@ impl Store {
                 delta.started_at,
                 delta.ended_at,
                 byte_offset as i64,
+                live_flag,
                 delta.model,
                 delta.git_branch,
+                epoch,
             ],
         )?;
+
+        if let Some(cost) = &delta.cost {
+            persist_cost(&tx, &delta.session_id, cost)?;
+        }
 
         for uuid in &delta.seen_uuids {
             tx.execute(
@@ -305,6 +362,14 @@ impl Store {
             "DELETE FROM ingested_uuids WHERE session_id = ?1",
             params![session_id],
         )?;
+        conn.execute(
+            "DELETE FROM session_model_costs WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET total_cost_usd = NULL, has_unknown_model_cost = 0 WHERE id = ?1",
+            params![session_id],
+        )?;
         Ok(())
     }
 
@@ -328,35 +393,14 @@ impl Store {
             "SELECT id, project_slug, cwd, title, model, git_branch, started_at, ended_at,
                     is_live, user_prompt_count, skill_count, subagent_count, compaction_count,
                     total_input_tokens, total_output_tokens, total_cache_read_tokens,
-                    total_cache_creation_tokens, source_path
+                    total_cache_creation_tokens, source_path, total_cost_usd, has_unknown_model_cost
              FROM sessions
              ORDER BY is_live DESC,
                       COALESCE(last_ingested_at, ended_at, started_at) DESC,
                       COALESCE(ended_at, started_at) DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(SessionSummary {
-                    id: r.get(0)?,
-                    project_slug: r.get(1)?,
-                    cwd: r.get(2)?,
-                    title: r.get(3)?,
-                    model: r.get(4)?,
-                    git_branch: r.get(5)?,
-                    started_at: r.get(6)?,
-                    ended_at: r.get(7)?,
-                    is_live: r.get::<_, i64>(8)? != 0,
-                    user_prompt_count: r.get(9)?,
-                    skill_count: r.get(10)?,
-                    subagent_count: r.get(11)?,
-                    compaction_count: r.get(12)?,
-                    total_input_tokens: r.get(13)?,
-                    total_output_tokens: r.get(14)?,
-                    total_cache_read_tokens: r.get(15)?,
-                    total_cache_creation_tokens: r.get(16)?,
-                    source_path: r.get(17)?,
-                })
-            })?
+            .query_map([], session_summary_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -368,31 +412,10 @@ impl Store {
                 "SELECT id, project_slug, cwd, title, model, git_branch, started_at, ended_at,
                         is_live, user_prompt_count, skill_count, subagent_count, compaction_count,
                         total_input_tokens, total_output_tokens, total_cache_read_tokens,
-                        total_cache_creation_tokens, source_path
+                        total_cache_creation_tokens, source_path, total_cost_usd, has_unknown_model_cost
                  FROM sessions WHERE id = ?1",
                 params![id],
-                |r| {
-                    Ok(SessionSummary {
-                        id: r.get(0)?,
-                        project_slug: r.get(1)?,
-                        cwd: r.get(2)?,
-                        title: r.get(3)?,
-                        model: r.get(4)?,
-                        git_branch: r.get(5)?,
-                        started_at: r.get(6)?,
-                        ended_at: r.get(7)?,
-                        is_live: r.get::<_, i64>(8)? != 0,
-                        user_prompt_count: r.get(9)?,
-                        skill_count: r.get(10)?,
-                        subagent_count: r.get(11)?,
-                        compaction_count: r.get(12)?,
-                        total_input_tokens: r.get(13)?,
-                        total_output_tokens: r.get(14)?,
-                        total_cache_read_tokens: r.get(15)?,
-                        total_cache_creation_tokens: r.get(16)?,
-                        source_path: r.get(17)?,
-                    })
-                },
+                session_summary_from_row,
             )
             .optional()?;
         Ok(row)
@@ -458,6 +481,30 @@ impl Store {
             })
             .collect();
 
+        let mut cstmt = conn.prepare(
+            "SELECT model, cost_usd, input_tokens, output_tokens, thinking_tokens,
+                    cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens,
+                    cache_creation_1h_tokens, web_search_requests
+             FROM session_model_costs WHERE session_id = ?1
+             ORDER BY cost_usd DESC, model",
+        )?;
+        let model_costs: Vec<ModelCost> = cstmt
+            .query_map(params![id], |r| {
+                Ok(ModelCost {
+                    model: r.get(0)?,
+                    cost_usd: r.get(1)?,
+                    input_tokens: r.get(2)?,
+                    output_tokens: r.get(3)?,
+                    thinking_tokens: r.get(4)?,
+                    cache_read_tokens: r.get(5)?,
+                    cache_creation_tokens: r.get(6)?,
+                    cache_creation_5m_tokens: r.get(7)?,
+                    cache_creation_1h_tokens: r.get(8)?,
+                    web_search_requests: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
         let filter = |t: &str| {
             events
                 .iter()
@@ -476,8 +523,76 @@ impl Store {
             tools: filter("tool"),
             events,
             token_series,
+            model_costs,
         }))
     }
+}
+
+fn session_summary_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    Ok(SessionSummary {
+        id: r.get(0)?,
+        project_slug: r.get(1)?,
+        cwd: r.get(2)?,
+        title: r.get(3)?,
+        model: r.get(4)?,
+        git_branch: r.get(5)?,
+        started_at: r.get(6)?,
+        ended_at: r.get(7)?,
+        is_live: r.get::<_, i64>(8)? != 0,
+        user_prompt_count: r.get(9)?,
+        skill_count: r.get(10)?,
+        subagent_count: r.get(11)?,
+        compaction_count: r.get(12)?,
+        total_input_tokens: r.get(13)?,
+        total_output_tokens: r.get(14)?,
+        total_cache_read_tokens: r.get(15)?,
+        total_cache_creation_tokens: r.get(16)?,
+        source_path: r.get(17)?,
+        total_cost_usd: r.get(18)?,
+        has_unknown_model_cost: r.get::<_, i64>(19)? != 0,
+    })
+}
+
+fn persist_cost(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    cost: &crate::ingest::CostSnapshot,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE sessions SET total_cost_usd = ?1, has_unknown_model_cost = ?2 WHERE id = ?3",
+        params![
+            cost.total_cost_usd,
+            if cost.has_unknown_model_cost { 1 } else { 0 },
+            session_id
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM session_model_costs WHERE session_id = ?1",
+        params![session_id],
+    )?;
+    for model in &cost.models {
+        tx.execute(
+            "INSERT INTO session_model_costs (
+                session_id, model, cost_usd, input_tokens, output_tokens, thinking_tokens,
+                cache_read_tokens, cache_creation_tokens, cache_creation_5m_tokens,
+                cache_creation_1h_tokens, web_search_requests
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                session_id,
+                model.model,
+                model.cost_usd,
+                model.input_tokens,
+                model.output_tokens,
+                model.thinking_tokens,
+                model.cache_read_tokens,
+                model.cache_creation_tokens,
+                model.cache_creation_5m_tokens,
+                model.cache_creation_1h_tokens,
+                model.web_search_requests
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn merge_detail_json(existing: &str, incoming: &str) -> String {

@@ -3,7 +3,7 @@
 mod extract;
 mod parse;
 
-pub use extract::{extract_session_delta, SessionDelta};
+pub use extract::{extract_session_delta, CostSnapshot, SessionDelta, EXTRACT_EPOCH};
 pub use parse::parse_jsonl_lines;
 
 use crate::store::{Store, StoreError};
@@ -45,9 +45,12 @@ pub fn ingest_file(store: &Store, path: &Path) -> Result<(), IngestError> {
 
     let mut offset = store.byte_offset(&session_id)?.unwrap_or(0);
     let len = meta.len();
+    let stored_epoch = store.extract_epoch(&session_id)?.unwrap_or(0);
+    // Only rewrite sessions that were already scanned under an older extractor.
+    let extract_catchup = stored_epoch < EXTRACT_EPOCH && offset > 0;
 
-    // Truncation / rewrite: reset store rows and re-read from start.
-    if len < offset {
+    // Truncation / rewrite, or extract coverage changed: reset rows and re-read.
+    if len < offset || extract_catchup {
         store.reset_session_content(&session_id)?;
         offset = 0;
     }
@@ -85,7 +88,11 @@ pub fn ingest_file(store: &Store, path: &Path) -> Result<(), IngestError> {
 
     let records = parse_jsonl_lines(&lines);
     let delta = extract_session_delta(&session_id, &project_slug, path, &records);
-    store.apply_delta(&delta, consumed)?;
+    if extract_catchup {
+        store.apply_delta_with_activity(&delta, consumed, false)?;
+    } else {
+        store.apply_delta(&delta, consumed)?;
+    }
     Ok(())
 }
 
@@ -255,5 +262,91 @@ mod tests {
         let s = store.get_session(sid).unwrap().unwrap();
         assert!(s.is_live);
         assert_eq!(s.user_prompt_count, 2);
+    }
+
+    #[test]
+    fn ingests_cost_state_from_fixture_slice() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-heimdall-fixtures");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "374523d6-7d6c-4da2-a5de-7d4de6d6f06b";
+        let path = projects.join(format!("{sid}.jsonl"));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("cost-state-slice.jsonl");
+        std::fs::copy(&fixture, &path).unwrap();
+        ingest_file(&store, &path).unwrap();
+
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        let total = detail.session.total_cost_usd.expect("totalCostUSD");
+        assert!((total - 516.9032497999988).abs() < 1e-9);
+        assert!(!detail.session.has_unknown_model_cost);
+        assert_eq!(detail.model_costs.len(), 3);
+        assert_eq!(detail.model_costs[0].model, "claude-opus-5-5");
+        assert_eq!(detail.model_costs[0].cache_read_tokens, 1_063_089_107);
+        assert_eq!(detail.model_costs[1].model, "claude-fable-5-2");
+        assert!((detail.model_costs[1].cost_usd - 20.5777884).abs() < 1e-9);
+        assert_eq!(detail.model_costs[2].model, "claude-haiku-5-5");
+        assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
+    }
+
+    #[test]
+    fn stale_extract_epoch_reingests_cost_without_reviving() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-heimdall-fixtures");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "374523d6-7d6c-4da2-a5de-7d4de6d6f06b";
+        let path = projects.join(format!("{sid}.jsonl"));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("cost-state-slice.jsonl");
+        std::fs::copy(&fixture, &path).unwrap();
+        ingest_file(&store, &path).unwrap();
+        assert!(store
+            .get_session_detail(sid)
+            .unwrap()
+            .unwrap()
+            .session
+            .total_cost_usd
+            .is_some());
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM session_model_costs WHERE session_id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET extract_epoch = 0, is_live = 0, total_cost_usd = NULL,
+                        last_ingested_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+        }
+        assert!(store
+            .get_session_detail(sid)
+            .unwrap()
+            .unwrap()
+            .session
+            .total_cost_usd
+            .is_none());
+
+        ingest_file(&store, &path).unwrap();
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        assert!(
+            (detail.session.total_cost_usd.unwrap() - 516.9032497999988).abs() < 1e-9,
+            "epoch catch-up should restore cost-state"
+        );
+        assert_eq!(detail.model_costs.len(), 3);
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(!s.is_live, "extract catch-up must not mark History live");
+        assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
     }
 }

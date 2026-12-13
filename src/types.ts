@@ -16,7 +16,22 @@ export type SessionSummary = {
   totalOutputTokens: number;
   totalCacheReadTokens: number;
   totalCacheCreationTokens: number;
+  totalCostUsd?: number | null;
+  hasUnknownModelCost?: boolean;
   sourcePath: string;
+};
+
+export type ModelCost = {
+  model: string;
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  cacheCreation5mTokens: number;
+  cacheCreation1hTokens: number;
+  webSearchRequests: number;
 };
 
 export type SessionEvent = {
@@ -43,6 +58,7 @@ export type SessionDetail = {
   session: SessionSummary;
   events: SessionEvent[];
   tokenSeries: TokenPoint[];
+  modelCosts: ModelCost[];
   systemPrompts: SessionEvent[];
   userPrompts: SessionEvent[];
   skills: SessionEvent[];

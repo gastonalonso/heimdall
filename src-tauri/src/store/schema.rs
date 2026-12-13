@@ -25,7 +25,10 @@ pub fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             user_prompt_count INTEGER NOT NULL DEFAULT 0,
             skill_count INTEGER NOT NULL DEFAULT 0,
             subagent_count INTEGER NOT NULL DEFAULT 0,
-            compaction_count INTEGER NOT NULL DEFAULT 0
+            compaction_count INTEGER NOT NULL DEFAULT 0,
+            extract_epoch INTEGER NOT NULL DEFAULT 0,
+            total_cost_usd REAL,
+            has_unknown_model_cost INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS events (
@@ -66,11 +69,30 @@ pub fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
             PRIMARY KEY(session_id, uuid),
             FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
         );
+
+        CREATE TABLE IF NOT EXISTS session_model_costs (
+            session_id TEXT NOT NULL,
+            model TEXT NOT NULL,
+            cost_usd REAL NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            thinking_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_5m_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0,
+            web_search_requests INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(session_id, model),
+            FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        );
         "#,
     )?;
     // CREATE TABLE IF NOT EXISTS does not add columns to existing DBs that
     // predate `is_live` (or had it dropped). Backfill when missing.
     ensure_sessions_is_live_column(conn)?;
+    ensure_sessions_extract_epoch_column(conn)?;
+    ensure_sessions_total_cost_usd_column(conn)?;
+    ensure_sessions_has_unknown_model_cost_column(conn)?;
     Ok(())
 }
 
@@ -84,6 +106,38 @@ fn ensure_sessions_is_live_column(conn: &Connection) -> Result<(), rusqlite::Err
     if !sessions_has_is_live(conn)? {
         conn.execute(
             "ALTER TABLE sessions ADD COLUMN is_live INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn sessions_has_column(conn: &Connection, name: &str) -> Result<bool, rusqlite::Error> {
+    let mut stmt = conn.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1")?;
+    stmt.exists(rusqlite::params![name])
+}
+
+fn ensure_sessions_extract_epoch_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !sessions_has_column(conn, "extract_epoch")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN extract_epoch INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_sessions_total_cost_usd_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !sessions_has_column(conn, "total_cost_usd")? {
+        conn.execute("ALTER TABLE sessions ADD COLUMN total_cost_usd REAL", [])?;
+    }
+    Ok(())
+}
+
+fn ensure_sessions_has_unknown_model_cost_column(conn: &Connection) -> Result<(), rusqlite::Error> {
+    if !sessions_has_column(conn, "has_unknown_model_cost")? {
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN has_unknown_model_cost INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -146,5 +200,8 @@ mod tests {
         // Idempotent on a second migrate.
         migrate(&conn).unwrap();
         assert!(sessions_has_is_live(&conn).unwrap());
+        assert!(sessions_has_column(&conn, "extract_epoch").unwrap());
+        assert!(sessions_has_column(&conn, "total_cost_usd").unwrap());
+        assert!(sessions_has_column(&conn, "has_unknown_model_cost").unwrap());
     }
 }

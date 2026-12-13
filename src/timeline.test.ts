@@ -62,11 +62,13 @@ function detail(partial: Partial<SessionDetail> = {}): SessionDetail {
     session: summary(),
     events: [],
     tokenSeries: [],
+    modelCosts: [],
     systemPrompts: [],
     userPrompts: [],
     skills: [],
     subagents: [],
     compactions: [],
+    tools: [],
     ...partial,
   };
 }
