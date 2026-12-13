@@ -80,7 +80,8 @@ npm run tauri dev
 
 ## UI
 
-- **Live / History** session list (live ≈ ingested within the last ~30 minutes).
+- **Live / History** session list (live ≈ new bytes ingested within the last ~30 minutes). Rescan / no-new-bytes touches do not revive History sessions.
+- Within each group, sessions are newest-first (`last_ingested_at`, then `ended_at` / `started_at`).
 - Session detail: name, system prompts, user prompts, skills, subagents, token usage chart, context usage chart (with compaction counts).
 
 ## Environment

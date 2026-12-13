@@ -107,6 +107,9 @@ impl Store {
         Ok(v.map(|x| x as u64))
     }
 
+    /// Ensure a session row exists / refresh `source_path` + `byte_offset` without
+    /// treating the visit as activity. Rescan/watcher no-new-bytes paths must not
+    /// flip `is_live` or refresh `last_ingested_at` (that would revive History).
     pub fn touch_session_path(
         &self,
         session_id: &str,
@@ -116,13 +119,11 @@ impl Store {
     ) -> Result<(), StoreError> {
         let conn = self.conn.lock();
         conn.execute(
-            "INSERT INTO sessions (id, project_slug, source_path, byte_offset, last_ingested_at, is_live)
-             VALUES (?1, ?2, ?3, ?4, datetime('now'), 1)
+            "INSERT INTO sessions (id, project_slug, source_path, byte_offset, is_live)
+             VALUES (?1, ?2, ?3, ?4, 0)
              ON CONFLICT(id) DO UPDATE SET
                source_path = excluded.source_path,
-               byte_offset = excluded.byte_offset,
-               last_ingested_at = excluded.last_ingested_at,
-               is_live = 1",
+               byte_offset = excluded.byte_offset",
             params![session_id, project_slug, path.display().to_string(), offset as i64],
         )?;
         Ok(())
@@ -302,7 +303,9 @@ impl Store {
                     total_input_tokens, total_output_tokens, total_cache_read_tokens,
                     total_cache_creation_tokens, source_path
              FROM sessions
-             ORDER BY is_live DESC, COALESCE(ended_at, started_at) DESC",
+             ORDER BY is_live DESC,
+                      COALESCE(last_ingested_at, ended_at, started_at) DESC,
+                      COALESCE(ended_at, started_at) DESC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -468,4 +471,185 @@ fn refresh_aggregates(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Resul
 
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect::<String>() + "…"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::SessionDelta;
+    use tempfile::tempdir;
+
+    fn delta(id: &str, started_at: &str, ended_at: &str, title: &str) -> SessionDelta {
+        SessionDelta {
+            session_id: id.to_string(),
+            project_slug: "-test".into(),
+            source_path: format!("/tmp/{id}.jsonl"),
+            custom_title: Some(title.into()),
+            started_at: Some(started_at.into()),
+            ended_at: Some(ended_at.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn list_sessions_newest_first_by_date() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+
+        store
+            .apply_delta(
+                &delta(
+                    "old",
+                    "2026-01-01T00:00:00.000Z",
+                    "2026-01-01T01:00:00.000Z",
+                    "old",
+                ),
+                1,
+            )
+            .unwrap();
+        store
+            .apply_delta(
+                &delta(
+                    "mid",
+                    "2026-02-01T00:00:00.000Z",
+                    "2026-02-01T01:00:00.000Z",
+                    "mid",
+                ),
+                1,
+            )
+            .unwrap();
+        store
+            .apply_delta(
+                &delta(
+                    "new",
+                    "2026-03-01T00:00:00.000Z",
+                    "2026-03-01T01:00:00.000Z",
+                    "new",
+                ),
+                1,
+            )
+            .unwrap();
+
+        // Same last_ingested_at second: secondary key must order by ended/started DESC.
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE sessions SET last_ingested_at = '2026-03-15 12:00:00'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let ids: Vec<_> = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["new", "mid", "old"]);
+    }
+
+    #[test]
+    fn list_sessions_prefers_last_ingested_activity() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+
+        store
+            .apply_delta(
+                &delta(
+                    "older-session",
+                    "2026-01-01T00:00:00.000Z",
+                    "2026-01-01T01:00:00.000Z",
+                    "older",
+                ),
+                1,
+            )
+            .unwrap();
+        store
+            .apply_delta(
+                &delta(
+                    "newer-session",
+                    "2026-06-01T00:00:00.000Z",
+                    "2026-06-01T01:00:00.000Z",
+                    "newer",
+                ),
+                1,
+            )
+            .unwrap();
+
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE sessions SET last_ingested_at = '2026-01-10 00:00:00' WHERE id = 'newer-session'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE sessions SET last_ingested_at = '2026-06-10 00:00:00' WHERE id = 'older-session'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let ids: Vec<_> = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        // Recent Heimdall activity wins over older session calendar dates.
+        assert_eq!(ids, vec!["older-session", "newer-session"]);
+    }
+
+    #[test]
+    fn touch_session_path_does_not_revive_stale() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("t.db")).unwrap();
+        let path = dir.path().join("sess.jsonl");
+        std::fs::write(&path, "").unwrap();
+
+        store
+            .apply_delta(
+                &delta(
+                    "stale",
+                    "2026-01-01T00:00:00.000Z",
+                    "2026-01-01T01:00:00.000Z",
+                    "stale",
+                ),
+                10,
+            )
+            .unwrap();
+
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "UPDATE sessions SET is_live = 0, last_ingested_at = '2020-01-01 00:00:00' WHERE id = 'stale'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let before = store.get_session("stale").unwrap().unwrap();
+        assert!(!before.is_live);
+
+        store
+            .touch_session_path("stale", &path, "-test", 10)
+            .unwrap();
+
+        let after = store.get_session("stale").unwrap().unwrap();
+        assert!(!after.is_live);
+        {
+            let conn = store.conn.lock();
+            let last: String = conn
+                .query_row(
+                    "SELECT last_ingested_at FROM sessions WHERE id = 'stale'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "2020-01-01 00:00:00");
+        }
+        // Path may refresh without flipping liveness.
+        assert_eq!(after.source_path, path.display().to_string());
+    }
 }

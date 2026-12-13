@@ -78,7 +78,7 @@ pub fn ingest_file(store: &Store, path: &Path) -> Result<(), IngestError> {
     }
 
     if lines.is_empty() && offset == consumed {
-        // Touch live flag / path even with no new lines.
+        // Path/offset only — do not flip live or refresh last_ingested_at.
         store.touch_session_path(&session_id, path, &project_slug, consumed)?;
         return Ok(());
     }
@@ -188,5 +188,68 @@ mod tests {
         ingest_file(&store, &path).unwrap();
         let s = store.get_session("11111111-1111-1111-1111-111111111111").unwrap().unwrap();
         assert_eq!(s.user_prompt_count, 1);
+    }
+
+    #[test]
+    fn rescan_without_new_bytes_does_not_mark_live() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-home-demo");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "22222222-2222-2222-2222-222222222222";
+        let path = projects.join(format!("{sid}.jsonl"));
+
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u1","sessionId":"{sid}","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/home/demo","message":{{"role":"user","content":"hello"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(s.is_live);
+
+        // Age the session stale without going through apply_delta (simulates History).
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE sessions SET is_live = 0, last_ingested_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+        }
+        assert!(!store.get_session(sid).unwrap().unwrap().is_live);
+
+        // Rescan / re-ingest with no new lines must not revive.
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(!s.is_live);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let last: String = conn
+                .query_row(
+                    "SELECT last_ingested_at FROM sessions WHERE id = ?1",
+                    rusqlite::params![sid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(last, "2020-01-01 00:00:00");
+        }
+
+        // New bytes still mark live.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u2","sessionId":"{sid}","timestamp":"2026-01-01T00:01:00.000Z","cwd":"/home/demo","message":{{"role":"user","content":"again"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(s.is_live);
+        assert_eq!(s.user_prompt_count, 2);
     }
 }
