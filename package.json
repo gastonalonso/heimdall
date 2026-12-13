@@ -8,7 +8,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:rust": "cd src-tauri && cargo test"
+    "test:rust": "cd src-tauri && cargo test",
+    "test:filter": "node --experimental-strip-types --test src/directoryFilter.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

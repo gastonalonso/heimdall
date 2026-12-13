@@ -67,6 +67,11 @@ code {
   padding: 1.25rem 1.2rem 1rem;
 }
 
+.brand-copy {
+  flex: 1;
+  min-width: 0;
+}
+
 .brand-mark {
   width: 2.1rem;
   height: 2.1rem;
@@ -132,6 +137,206 @@ code {
 .sidebar-actions button:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.icon-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.15rem;
+  height: 2.15rem;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 0.55rem;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.icon-btn:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.icon-btn.active {
+  background: var(--accent-dim);
+  border-color: rgba(126, 210, 186, 0.35);
+  color: var(--accent);
+}
+
+.settings {
+  max-width: 40rem;
+  animation: fade-up 420ms ease both;
+}
+
+.settings-hero {
+  margin-bottom: 1.5rem;
+}
+
+.settings-back {
+  font: inherit;
+  margin: 0 0 0.85rem;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: 0.45rem;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.settings-back:hover {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.settings-hero h1 {
+  margin: 0.25rem 0 0.55rem;
+  font-family: var(--font-display);
+  font-weight: 550;
+  font-size: clamp(1.8rem, 2.8vw, 2.4rem);
+  letter-spacing: -0.02em;
+}
+
+.settings-lead {
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.55;
+  max-width: 34rem;
+}
+
+.settings-section {
+  background: rgba(12, 24, 28, 0.72);
+  border: 1px solid var(--line);
+  border-radius: 0.85rem;
+  overflow: hidden;
+}
+
+.settings-section-head {
+  padding: 0.95rem 1.1rem 0.65rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-section-head h2 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.settings-section-head p {
+  margin: 0.3rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.directory-filter-tree,
+.directory-filter-children {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.directory-filter-tree {
+  padding: 0.35rem 0.45rem 0.5rem;
+}
+
+.directory-filter-node {
+  margin: 0;
+}
+
+.directory-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.35rem 0.55rem 0.35rem 0.7rem;
+  border-radius: 0.45rem;
+  color: var(--ink);
+  font-size: 0.88rem;
+  transition: background 140ms ease;
+}
+
+.directory-filter-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.directory-filter-row.inherited {
+  opacity: 0.55;
+}
+
+.directory-filter-twist {
+  flex-shrink: 0;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0.3rem;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.7rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.directory-filter-twist:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink);
+}
+
+.directory-filter-twist.spacer {
+  cursor: default;
+  pointer-events: none;
+}
+
+.directory-filter-label {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.directory-filter-row.inherited .directory-filter-label {
+  cursor: default;
+}
+
+.directory-filter-label input {
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  margin: 0;
+  width: 1rem;
+  height: 1rem;
+}
+
+.directory-filter-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.directory-filter-row:hover .directory-filter-label span {
+  color: var(--ink);
+}
+
+.directory-filter-empty {
+  margin: 0;
+  padding: 1rem 1.1rem 1.15rem;
+  color: var(--muted);
+  font-size: 0.88rem;
 }
 
 .session-pane {

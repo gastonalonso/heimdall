@@ -3,8 +3,17 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import { SessionDetailView } from "./components/SessionDetail";
 import { SessionList } from "./components/SessionList";
+import { SettingsView } from "./components/SettingsView";
+import {
+  filterSessionsByDirectory,
+  loadUncheckedDirectories,
+  saveUncheckedDirectories,
+  setDirectoryChecked,
+} from "./directoryFilter";
 import type { PathsInfo, SessionDetail, SessionSummary } from "./types";
 import "./App.css";
+
+type MainView = "session" | "settings";
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -13,20 +22,35 @@ export default function App() {
   const [paths, setPaths] = useState<PathsInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<MainView>("session");
+  const [uncheckedDirs, setUncheckedDirs] = useState<Set<string>>(() => loadUncheckedDirectories());
+
+  const visibleSessions = filterSessionsByDirectory(sessions, uncheckedDirs);
 
   const refresh = useCallback(async () => {
     try {
       const list = await api.listSessions();
       setSessions(list);
       setError(null);
-      setSelectedId((prev) => {
-        if (prev && list.some((s) => s.id === prev)) return prev;
-        return list[0]?.id ?? null;
-      });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
+
+  useEffect(() => {
+    setSelectedId((prev) => {
+      if (prev && visibleSessions.some((s) => s.id === prev)) return prev;
+      return visibleSessions[0]?.id ?? null;
+    });
+  }, [visibleSessions]);
+
+  function onToggleDirectory(directory: string, checked: boolean) {
+    setUncheckedDirs((prev) => {
+      const next = setDirectoryChecked(directory, checked, prev);
+      saveUncheckedDirectories(next);
+      return next;
+    });
+  }
 
   useEffect(() => {
     void api.getPaths().then(setPaths).catch(() => undefined);
@@ -75,15 +99,30 @@ export default function App() {
     }
   }
 
+  function openSession(id: string) {
+    setSelectedId(id);
+    setView("session");
+  }
+
   return (
     <div className="shell">
       <aside className="sidebar">
         <div className="brand">
           <span className="brand-mark" aria-hidden />
-          <div>
+          <div className="brand-copy">
             <p className="brand-name">Heimdall</p>
             <p className="brand-tag">Claude Code session watch</p>
           </div>
+          <button
+            type="button"
+            className={`icon-btn${view === "settings" ? " active" : ""}`}
+            aria-label="Settings"
+            aria-pressed={view === "settings"}
+            title="Settings"
+            onClick={() => setView((v) => (v === "settings" ? "session" : "settings"))}
+          >
+            <GearIcon />
+          </button>
         </div>
         <div className="sidebar-actions">
           <button type="button" onClick={() => void onRescan()} disabled={busy}>
@@ -91,9 +130,9 @@ export default function App() {
           </button>
         </div>
         <SessionList
-          sessions={sessions}
-          selectedId={selectedId}
-          onSelect={setSelectedId}
+          sessions={visibleSessions}
+          selectedId={view === "session" ? selectedId : null}
+          onSelect={openSession}
         />
         {paths && (
           <footer className="paths">
@@ -108,7 +147,14 @@ export default function App() {
       </aside>
       <main className="main">
         {error && <div className="banner error">{error}</div>}
-        {!detail ? (
+        {view === "settings" ? (
+          <SettingsView
+            sessions={sessions}
+            unchecked={uncheckedDirs}
+            onToggle={onToggleDirectory}
+            onBack={() => setView("session")}
+          />
+        ) : !detail ? (
           <div className="empty-main">
             <h1>Waiting for sessions</h1>
             <p>
@@ -121,5 +167,23 @@ export default function App() {
         )}
       </main>
     </div>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden>
+      <path
+        d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+      <path
+        d="M19.4 13a7.7 7.7 0 0 0 .05-2l2.05-1.55-2-3.46-2.4.95a7.9 7.9 0 0 0-1.73-1L15 3.5h-6l-.37 2.44a7.9 7.9 0 0 0-1.73 1l-2.4-.95-2 3.46L4.55 11a7.7 7.7 0 0 0 0 2l-2.05 1.55 2 3.46 2.4-.95a7.9 7.9 0 0 0 1.73 1L9 20.5h6l.37-2.44a7.9 7.9 0 0 0 1.73-1l2.4.95 2-3.46L19.4 13Z"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }
