@@ -1,0 +1,192 @@
+//! Claude Code JSONL ingest: defensive parsing + metric extraction.
+
+mod extract;
+mod parse;
+
+pub use extract::{extract_session_delta, SessionDelta};
+pub use parse::parse_jsonl_lines;
+
+use crate::store::{Store, StoreError};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum IngestError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+}
+
+/// Append-safe ingest of one session transcript.
+///
+/// Tracks a byte offset of the last fully-consumed line. If the file shrinks
+/// (rewrite / compaction artifact), re-reads from the start and upserts by uuid.
+pub fn ingest_file(store: &Store, path: &Path) -> Result<(), IngestError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+
+    let session_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let project_slug = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let mut offset = store.byte_offset(&session_id)?.unwrap_or(0);
+    let len = meta.len();
+
+    // Truncation / rewrite: reset store rows and re-read from start.
+    if len < offset {
+        store.reset_session_content(&session_id)?;
+        offset = 0;
+    }
+
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut reader = BufReader::new(file);
+
+    let mut buf = String::new();
+    let mut consumed = offset;
+    let mut lines: Vec<String> = Vec::new();
+
+    loop {
+        buf.clear();
+        let n = reader.read_line(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        // Incomplete trailing line (live append): leave for next pass.
+        if !buf.ends_with('\n') {
+            break;
+        }
+        consumed += n as u64;
+        let trimmed = buf.trim_end_matches(['\r', '\n']).to_string();
+        if !trimmed.is_empty() {
+            lines.push(trimmed);
+        }
+    }
+
+    if lines.is_empty() && offset == consumed {
+        // Touch live flag / path even with no new lines.
+        store.touch_session_path(&session_id, path, &project_slug, consumed)?;
+        return Ok(());
+    }
+
+    let records = parse_jsonl_lines(&lines);
+    let delta = extract_session_delta(&session_id, &project_slug, path, &records);
+    store.apply_delta(&delta, consumed)?;
+    Ok(())
+}
+
+/// Full scan of `projects/*/*.jsonl` (top-level only).
+pub fn scan_all(store: &Store, projects_dir: &Path) -> Result<usize, IngestError> {
+    if !projects_dir.exists() {
+        return Ok(0);
+    }
+    let mut count = 0;
+    for entry in walkdir::WalkDir::new(projects_dir)
+        .min_depth(2)
+        .max_depth(2)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        ingest_file(store, path)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+    use std::io::Write;
+    use tempfile::tempdir;
+
+    #[test]
+    fn ingests_repo_fixture() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-heimdall-fixtures");
+        std::fs::create_dir_all(&projects).unwrap();
+        let path = projects.join("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("sample-session.jsonl");
+        std::fs::copy(&fixture, &path).unwrap();
+        ingest_file(&store, &path).unwrap();
+        let detail = store
+            .get_session_detail("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+            .unwrap()
+            .expect("session");
+        assert_eq!(detail.session.title, "Heimdall fixture walkthrough");
+        assert_eq!(detail.user_prompts.len(), 2);
+        assert!(!detail.skills.is_empty());
+        assert!(!detail.subagents.is_empty());
+        assert_eq!(detail.compactions.len(), 1);
+        assert_eq!(detail.token_series.len(), 4);
+    }
+
+    #[test]
+    fn append_safe_and_truncation() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-home-demo");
+        std::fs::create_dir_all(&projects).unwrap();
+        let path = projects.join("11111111-1111-1111-1111-111111111111.jsonl");
+
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/home/demo","message":{{"role":"user","content":"hello"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session("11111111-1111-1111-1111-111111111111").unwrap().unwrap();
+        assert_eq!(s.user_prompt_count, 1);
+
+        // Append another prompt
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u2","sessionId":"11111111-1111-1111-1111-111111111111","timestamp":"2026-01-01T00:01:00.000Z","cwd":"/home/demo","message":{{"role":"user","content":"again"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session("11111111-1111-1111-1111-111111111111").unwrap().unwrap();
+        assert_eq!(s.user_prompt_count, 2);
+
+        // Truncate / rewrite
+        let mut f = File::create(&path).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","uuid":"u1","sessionId":"11111111-1111-1111-1111-111111111111","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/home/demo","message":{{"role":"user","content":"hello"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        ingest_file(&store, &path).unwrap();
+        let s = store.get_session("11111111-1111-1111-1111-111111111111").unwrap().unwrap();
+        assert_eq!(s.user_prompt_count, 1);
+    }
+}

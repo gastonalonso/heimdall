@@ -1,0 +1,471 @@
+//! SQLite durable store for ingested Claude Code sessions.
+
+mod schema;
+
+use crate::ingest::SessionDelta;
+use parking_lot::Mutex;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub project_slug: String,
+    pub cwd: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub git_branch: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub is_live: bool,
+    pub user_prompt_count: i64,
+    pub skill_count: i64,
+    pub subagent_count: i64,
+    pub compaction_count: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_cache_read_tokens: i64,
+    pub total_cache_creation_tokens: i64,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEvent {
+    pub id: i64,
+    pub session_id: String,
+    pub event_type: String,
+    pub timestamp: Option<String>,
+    pub summary: String,
+    pub detail_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenPoint {
+    pub timestamp: Option<String>,
+    pub message_id: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_creation_tokens: i64,
+    pub context_tokens: i64,
+    pub cumulative_output: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDetail {
+    pub session: SessionSummary,
+    pub events: Vec<SessionEvent>,
+    pub token_series: Vec<TokenPoint>,
+    pub system_prompts: Vec<SessionEvent>,
+    pub user_prompts: Vec<SessionEvent>,
+    pub skills: Vec<SessionEvent>,
+    pub subagents: Vec<SessionEvent>,
+    pub compactions: Vec<SessionEvent>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        schema::migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn byte_offset(&self, session_id: &str) -> Result<Option<u64>, StoreError> {
+        let conn = self.conn.lock();
+        let v: Option<i64> = conn
+            .query_row(
+                "SELECT byte_offset FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.map(|x| x as u64))
+    }
+
+    pub fn touch_session_path(
+        &self,
+        session_id: &str,
+        path: &Path,
+        project_slug: &str,
+        offset: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO sessions (id, project_slug, source_path, byte_offset, last_ingested_at, is_live)
+             VALUES (?1, ?2, ?3, ?4, datetime('now'), 1)
+             ON CONFLICT(id) DO UPDATE SET
+               source_path = excluded.source_path,
+               byte_offset = excluded.byte_offset,
+               last_ingested_at = excluded.last_ingested_at,
+               is_live = 1",
+            params![session_id, project_slug, path.display().to_string(), offset as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn apply_delta(&self, delta: &SessionDelta, byte_offset: u64) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        let tx = conn.unchecked_transaction()?;
+
+        // Filter events/tokens to uuids / message ids not yet stored when offset > 0.
+        // On full re-read (offset rewind handled by caller resetting file), we upsert.
+
+        tx.execute(
+            "INSERT INTO sessions (
+                id, project_slug, cwd, title, custom_title, ai_title, source_path,
+                started_at, ended_at, last_ingested_at, byte_offset, is_live, model, git_branch
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'), ?10, 1, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+               project_slug = excluded.project_slug,
+               cwd = COALESCE(excluded.cwd, sessions.cwd),
+               custom_title = COALESCE(excluded.custom_title, sessions.custom_title),
+               ai_title = COALESCE(excluded.ai_title, sessions.ai_title),
+               title = CASE
+                 WHEN excluded.custom_title IS NOT NULL THEN excluded.custom_title
+                 WHEN excluded.ai_title IS NOT NULL THEN excluded.ai_title
+                 ELSE sessions.title
+               END,
+               source_path = excluded.source_path,
+               started_at = COALESCE(sessions.started_at, excluded.started_at),
+               ended_at = COALESCE(excluded.ended_at, sessions.ended_at),
+               last_ingested_at = excluded.last_ingested_at,
+               byte_offset = excluded.byte_offset,
+               is_live = 1,
+               model = COALESCE(excluded.model, sessions.model),
+               git_branch = COALESCE(excluded.git_branch, sessions.git_branch)",
+            params![
+                delta.session_id,
+                delta.project_slug,
+                delta.cwd,
+                delta
+                    .custom_title
+                    .clone()
+                    .or_else(|| delta.ai_title.clone())
+                    .unwrap_or_else(|| short_id(&delta.session_id)),
+                delta.custom_title,
+                delta.ai_title,
+                delta.source_path,
+                delta.started_at,
+                delta.ended_at,
+                byte_offset as i64,
+                delta.model,
+                delta.git_branch,
+            ],
+        )?;
+
+        for uuid in &delta.seen_uuids {
+            tx.execute(
+                "INSERT OR IGNORE INTO ingested_uuids (session_id, uuid) VALUES (?1, ?2)",
+                params![delta.session_id, uuid],
+            )?;
+        }
+
+        for ev in &delta.events {
+            // Dedup: prefer uuid+event_type; for token events without stable uuid reuse message detail.
+            if let Some(uuid) = &ev.uuid {
+                let already: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM events WHERE session_id = ?1 AND uuid = ?2 AND event_type = ?3",
+                        params![delta.session_id, uuid, ev.event_type],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO events (session_id, uuid, event_type, timestamp, summary, detail_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        delta.session_id,
+                        uuid,
+                        ev.event_type,
+                        ev.timestamp,
+                        ev.summary,
+                        ev.detail_json
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO events (session_id, uuid, event_type, timestamp, summary, detail_json)
+                     VALUES (?1, NULL, ?2, ?3, ?4, ?5)",
+                    params![
+                        delta.session_id,
+                        ev.event_type,
+                        ev.timestamp,
+                        ev.summary,
+                        ev.detail_json
+                    ],
+                )?;
+            }
+        }
+
+        for sample in &delta.token_samples {
+            tx.execute(
+                "INSERT INTO token_samples (
+                    session_id, message_id, timestamp, input_tokens, output_tokens,
+                    cache_read_tokens, cache_creation_tokens, context_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session_id, message_id) DO UPDATE SET
+                   timestamp = COALESCE(excluded.timestamp, token_samples.timestamp),
+                   input_tokens = excluded.input_tokens,
+                   output_tokens = excluded.output_tokens,
+                   cache_read_tokens = excluded.cache_read_tokens,
+                   cache_creation_tokens = excluded.cache_creation_tokens,
+                   context_tokens = excluded.context_tokens",
+                params![
+                    delta.session_id,
+                    sample.message_id,
+                    sample.timestamp,
+                    sample.input_tokens,
+                    sample.output_tokens,
+                    sample.cache_read_tokens,
+                    sample.cache_creation_tokens,
+                    sample.context_tokens
+                ],
+            )?;
+        }
+
+        // If this was a full re-ingest (caller reset offset to 0 and rewrote file),
+        // prune events whose uuids are no longer present — only when re-scan empties then refills.
+        // Simpler approach: when byte_offset was reset by ingest (file shrink), ingest_file
+        // re-reads all lines; we need to clear and rebuild. Detect via a flag: if the first
+        // apply after shrink, delete prior rows. We pass this by checking whether offset
+        // before apply would have been higher — handled in ingest by deleting when len < offset.
+        // Here: recompute aggregates from tables.
+
+        refresh_aggregates(&tx, &delta.session_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Clear session-derived rows before a full re-ingest after truncation.
+    pub fn reset_session_content(&self, session_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        conn.execute("DELETE FROM events WHERE session_id = ?1", params![session_id])?;
+        conn.execute(
+            "DELETE FROM token_samples WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        conn.execute(
+            "DELETE FROM ingested_uuids WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_stale_sessions(&self, live_minutes: i64) -> Result<(), StoreError> {
+        let conn = self.conn.lock();
+        let modifier = format!("-{live_minutes} minutes");
+        conn.execute(
+            "UPDATE sessions SET is_live = 0
+             WHERE is_live = 1
+               AND (last_ingested_at IS NULL
+                    OR last_ingested_at < datetime('now', ?1))",
+            params![modifier],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>, StoreError> {
+        self.mark_stale_sessions(30)?;
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_slug, cwd, title, model, git_branch, started_at, ended_at,
+                    is_live, user_prompt_count, skill_count, subagent_count, compaction_count,
+                    total_input_tokens, total_output_tokens, total_cache_read_tokens,
+                    total_cache_creation_tokens, source_path
+             FROM sessions
+             ORDER BY is_live DESC, COALESCE(ended_at, started_at) DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SessionSummary {
+                    id: r.get(0)?,
+                    project_slug: r.get(1)?,
+                    cwd: r.get(2)?,
+                    title: r.get(3)?,
+                    model: r.get(4)?,
+                    git_branch: r.get(5)?,
+                    started_at: r.get(6)?,
+                    ended_at: r.get(7)?,
+                    is_live: r.get::<_, i64>(8)? != 0,
+                    user_prompt_count: r.get(9)?,
+                    skill_count: r.get(10)?,
+                    subagent_count: r.get(11)?,
+                    compaction_count: r.get(12)?,
+                    total_input_tokens: r.get(13)?,
+                    total_output_tokens: r.get(14)?,
+                    total_cache_read_tokens: r.get(15)?,
+                    total_cache_creation_tokens: r.get(16)?,
+                    source_path: r.get(17)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<SessionSummary>, StoreError> {
+        let conn = self.conn.lock();
+        let row = conn
+            .query_row(
+                "SELECT id, project_slug, cwd, title, model, git_branch, started_at, ended_at,
+                        is_live, user_prompt_count, skill_count, subagent_count, compaction_count,
+                        total_input_tokens, total_output_tokens, total_cache_read_tokens,
+                        total_cache_creation_tokens, source_path
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(SessionSummary {
+                        id: r.get(0)?,
+                        project_slug: r.get(1)?,
+                        cwd: r.get(2)?,
+                        title: r.get(3)?,
+                        model: r.get(4)?,
+                        git_branch: r.get(5)?,
+                        started_at: r.get(6)?,
+                        ended_at: r.get(7)?,
+                        is_live: r.get::<_, i64>(8)? != 0,
+                        user_prompt_count: r.get(9)?,
+                        skill_count: r.get(10)?,
+                        subagent_count: r.get(11)?,
+                        compaction_count: r.get(12)?,
+                        total_input_tokens: r.get(13)?,
+                        total_output_tokens: r.get(14)?,
+                        total_cache_read_tokens: r.get(15)?,
+                        total_cache_creation_tokens: r.get(16)?,
+                        source_path: r.get(17)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_session_detail(&self, id: &str) -> Result<Option<SessionDetail>, StoreError> {
+        let Some(session) = self.get_session(id)? else {
+            return Ok(None);
+        };
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, event_type, timestamp, summary, detail_json
+             FROM events WHERE session_id = ?1
+             ORDER BY COALESCE(timestamp, ''), id",
+        )?;
+        let events: Vec<SessionEvent> = stmt
+            .query_map(params![id], |r| {
+                Ok(SessionEvent {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    event_type: r.get(2)?,
+                    timestamp: r.get(3)?,
+                    summary: r.get(4)?,
+                    detail_json: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut tstmt = conn.prepare(
+            "SELECT timestamp, message_id, input_tokens, output_tokens, cache_read_tokens,
+                    cache_creation_tokens, context_tokens
+             FROM token_samples WHERE session_id = ?1
+             ORDER BY COALESCE(timestamp, ''), id",
+        )?;
+        let mut cumulative = 0i64;
+        let token_series: Vec<TokenPoint> = tstmt
+            .query_map(params![id], |r| {
+                let output: i64 = r.get(3)?;
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    output,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|(ts, mid, input, output, cr, cc, ctx)| {
+                cumulative += output;
+                TokenPoint {
+                    timestamp: ts,
+                    message_id: mid,
+                    input_tokens: input,
+                    output_tokens: output,
+                    cache_read_tokens: cr,
+                    cache_creation_tokens: cc,
+                    context_tokens: ctx,
+                    cumulative_output: cumulative,
+                }
+            })
+            .collect();
+
+        let filter = |t: &str| {
+            events
+                .iter()
+                .filter(|e| e.event_type == t)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+
+        Ok(Some(SessionDetail {
+            session,
+            system_prompts: filter("system_prompt"),
+            user_prompts: filter("user_prompt"),
+            skills: filter("skill"),
+            subagents: filter("subagent"),
+            compactions: filter("compaction"),
+            events,
+            token_series,
+        }))
+    }
+}
+
+fn refresh_aggregates(tx: &rusqlite::Transaction<'_>, session_id: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE sessions SET
+            user_prompt_count = (SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type = 'user_prompt'),
+            skill_count = (SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type = 'skill'),
+            subagent_count = (SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type = 'subagent'),
+            compaction_count = (SELECT COUNT(*) FROM events WHERE session_id = ?1 AND event_type = 'compaction'),
+            total_input_tokens = (SELECT COALESCE(SUM(input_tokens),0) FROM token_samples WHERE session_id = ?1),
+            total_output_tokens = (SELECT COALESCE(SUM(output_tokens),0) FROM token_samples WHERE session_id = ?1),
+            total_cache_read_tokens = (SELECT COALESCE(SUM(cache_read_tokens),0) FROM token_samples WHERE session_id = ?1),
+            total_cache_creation_tokens = (SELECT COALESCE(SUM(cache_creation_tokens),0) FROM token_samples WHERE session_id = ?1)
+         WHERE id = ?1",
+        params![session_id],
+    )?;
+    Ok(())
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect::<String>() + "…"
+}
