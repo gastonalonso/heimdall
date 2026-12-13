@@ -17,10 +17,12 @@ export function SessionList({
   sessions,
   selectedId,
   onSelect,
+  onPlayTimeline,
 }: {
   sessions: SessionSummary[];
   selectedId: string | null;
   onSelect: (id: string) => void;
+  onPlayTimeline: (id: string) => void;
 }) {
   const live = sessions.filter((s) => s.isLive);
   const hist = sessions.filter((s) => !s.isLive);
@@ -36,7 +38,7 @@ export function SessionList({
       ) : (
         <ul className="session-list">
           {items.map((s) => (
-            <li key={s.id}>
+            <li key={s.id} className="session-list-item">
               <button
                 type="button"
                 className={`session-row${selectedId === s.id ? " active" : ""}`}
@@ -56,6 +58,18 @@ export function SessionList({
                   <span>{s.subagentCount} agents</span>
                 </div>
               </button>
+              <button
+                type="button"
+                className="session-play"
+                aria-label={`Replay timeline for ${s.title || s.id.slice(0, 8)}`}
+                title="Replay timeline"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onPlayTimeline(s.id);
+                }}
+              >
+                <PlayIcon />
+              </button>
             </li>
           ))}
         </ul>
@@ -68,5 +82,13 @@ export function SessionList({
       {renderGroup("Live", live)}
       {renderGroup("History", hist)}
     </div>
+  );
+}
+
+function PlayIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden>
+      <path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86a1 1 0 0 0-1.5.86Z" />
+    </svg>
   );
 }

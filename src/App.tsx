@@ -4,6 +4,7 @@ import { api } from "./api";
 import { SessionDetailView } from "./components/SessionDetail";
 import { SessionList } from "./components/SessionList";
 import { SettingsView } from "./components/SettingsView";
+import { TimelineView } from "./components/TimelineView";
 import {
   filterSessionsByDirectory,
   loadUncheckedDirectories,
@@ -13,7 +14,7 @@ import {
 import type { PathsInfo, SessionDetail, SessionSummary } from "./types";
 import "./App.css";
 
-type MainView = "session" | "settings";
+type MainView = "session" | "settings" | "timeline";
 
 export default function App() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -104,6 +105,11 @@ export default function App() {
     setView("session");
   }
 
+  function openTimeline(id: string) {
+    setSelectedId(id);
+    setView("timeline");
+  }
+
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -131,8 +137,9 @@ export default function App() {
         </div>
         <SessionList
           sessions={visibleSessions}
-          selectedId={view === "session" ? selectedId : null}
+          selectedId={view === "session" || view === "timeline" ? selectedId : null}
           onSelect={openSession}
+          onPlayTimeline={openTimeline}
         />
         {paths && (
           <footer className="paths">
@@ -154,6 +161,8 @@ export default function App() {
             onToggle={onToggleDirectory}
             onBack={() => setView("session")}
           />
+        ) : view === "timeline" && detail ? (
+          <TimelineView detail={detail} onBack={() => setView("session")} />
         ) : !detail ? (
           <div className="empty-main">
             <h1>Waiting for sessions</h1>

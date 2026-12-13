@@ -32,11 +32,12 @@ Production build:
 npm run tauri build
 ```
 
-Rust unit tests (ingest + store, no GUI):
+Tests:
 
 ```bash
-npm run test:rust
-# or: cd src-tauri && cargo test
+npm run test:rust      # ingest + store (no GUI)
+npm run test:unit      # directory filter + timeline helpers
+npm run test:timeline  # timeline helpers only
 ```
 
 ## Where Claude Code JSONL lives
@@ -83,6 +84,7 @@ npm run tauri dev
 - **Live / History** session list (live ≈ new bytes ingested within the last ~30 minutes). Rescan / no-new-bytes touches do not revive History sessions.
 - Within each group, sessions are newest-first (`last_ingested_at`, then `ended_at` / `started_at`).
 - Session detail: name, system prompts, user prompts, skills, subagents, token usage chart, context usage chart (with compaction counts).
+- **Timeline replay**: play button on each session opens a separate view that animates prompts, skills, subagents, tokens, and context in timestamp order (variable speed + scrub). Visualization only — does not drive Claude or change live-session restore.
 
 ## Environment
 

@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test:rust": "cd src-tauri && cargo test",
-    "test:filter": "node --experimental-strip-types --test src/directoryFilter.test.ts"
+    "test:filter": "node --experimental-strip-types --test src/directoryFilter.test.ts",
+    "test:timeline": "node --experimental-strip-types --test src/timeline.test.ts",
+    "test:unit": "node --experimental-strip-types --test src/directoryFilter.test.ts src/timeline.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
