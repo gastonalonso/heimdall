@@ -10,7 +10,9 @@ use std::path::Path;
 /// Bump when extract coverage changes so already-ingested sessions re-read JSONL.
 /// Epoch 1: `cost-state` totals and per-model usage.
 /// Epoch 2: general `tool` events + `assistant_message`.
-pub const EXTRACT_EPOCH: i64 = 2;
+/// Epoch 3: re-read so sessions that reached epoch 2 without persisted `cost-state`
+/// (timeline/tool catch-up before cost landed, or cost PR never catch-up'd) pick up USD.
+pub const EXTRACT_EPOCH: i64 = 3;
 
 #[derive(Debug, Clone, Default)]
 pub struct EventRow {

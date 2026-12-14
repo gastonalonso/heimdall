@@ -400,4 +400,101 @@ mod tests {
         assert!(!s.is_live, "extract catch-up must not mark History live");
         assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
     }
+
+    /// Sessions stuck at epoch 2 with a full byte_offset and NULL cost must re-read
+    /// once EXTRACT_EPOCH advances (plain Rescan is a no-op while epoch is current).
+    #[test]
+    fn epoch2_without_cost_catchup_restores_cost_state() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir.path().join("projects").join("-heimdall-fixtures");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "374523d6-7d6c-4da2-a5de-7d4de6d6f06b";
+        let path = projects.join(format!("{sid}.jsonl"));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("cost-state-slice.jsonl");
+        std::fs::copy(&fixture, &path).unwrap();
+        ingest_file(&store, &path).unwrap();
+        assert!(store
+            .get_session_detail(sid)
+            .unwrap()
+            .unwrap()
+            .session
+            .total_cost_usd
+            .is_some());
+
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "DELETE FROM session_model_costs WHERE session_id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+            // Simulate the production sticky state: epoch already "current enough"
+            // that a same-epoch rescan skips the file, but cost was never written.
+            conn.execute(
+                "UPDATE sessions SET extract_epoch = 2, is_live = 0, total_cost_usd = NULL,
+                        last_ingested_at = '2020-01-01 00:00:00' WHERE id = ?1",
+                rusqlite::params![sid],
+            )
+            .unwrap();
+        }
+        assert!(store
+            .get_session_detail(sid)
+            .unwrap()
+            .unwrap()
+            .session
+            .total_cost_usd
+            .is_none());
+        assert_eq!(store.extract_epoch(sid).unwrap(), Some(2));
+
+        ingest_file(&store, &path).unwrap();
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        assert!(
+            (detail.session.total_cost_usd.unwrap() - 516.9032497999988).abs() < 1e-9,
+            "epoch > 2 catch-up must restore cost-state for sticky epoch-2 rows"
+        );
+        assert_eq!(detail.model_costs.len(), 3);
+        let s = store.get_session(sid).unwrap().unwrap();
+        assert!(!s.is_live, "extract catch-up must not mark History live");
+        assert_eq!(store.extract_epoch(sid).unwrap(), Some(EXTRACT_EPOCH));
+    }
+
+    #[test]
+    fn ingest_full_desktop_fixture_cost() {
+        let fixture = std::env::var("HEIMDALL_FULL_FIXTURE").unwrap_or_default();
+        if fixture.is_empty() {
+            return;
+        }
+        let fixture = Path::new(&fixture);
+        assert!(fixture.exists(), "fixture missing: {}", fixture.display());
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("t.db");
+        let store = Store::open(&db).unwrap();
+        let projects = dir
+            .path()
+            .join("projects")
+            .join("-Users-galonso-Documents-desktop");
+        std::fs::create_dir_all(&projects).unwrap();
+        let sid = "374523d6-7d6c-4da2-a5de-7d4de6d6f06b";
+        let path = projects.join(format!("{sid}.jsonl"));
+        if std::fs::hard_link(fixture, &path).is_err() {
+            std::fs::copy(fixture, &path).unwrap();
+        }
+        ingest_file(&store, &path).unwrap();
+        let detail = store.get_session_detail(sid).unwrap().unwrap();
+        assert!(
+            (detail
+                .session
+                .total_cost_usd
+                .expect("full fixture must persist totalCostUSD")
+                - 516.9032497999988)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(detail.model_costs.len(), 3);
+    }
 }
