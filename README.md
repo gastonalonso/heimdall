@@ -1,8 +1,18 @@
 # Heimdall
 
-Desktop app that watches **Claude Code** session JSONL transcripts on your machine, imports them into an app-owned SQLite store, and shows live + historical session telemetry (prompts, skills, subagents, token/context charts, compaction).
+Desktop app (Tauri) that monitors **Claude Code** JSONL transcripts into a durable local SQLite store and shows session timeline, usage, and cost.
 
-Stack: **Tauri 2 + React + TypeScript + SQLite (rusqlite)**.
+![Heimdall session cost view](docs/images/heimdall-session.png)
+
+**Stack:** Tauri 2 + React / TypeScript + SQLite (rusqlite).
+
+## Features
+
+- Watches `~/.claude/projects` for top-level session `*.jsonl` files and ingests them into an app-owned database
+- Live and History session lists (newest-first), with directory filtering
+- Session detail: prompts, skills, subagents, tools, token/context charts, compaction
+- Session cost from Claude cost-state (totals and per-model breakdown)
+- Timeline replay: play / scrub / speed through events (visualization only)
 
 ## Requirements
 
@@ -78,13 +88,6 @@ cp fixtures/sample-session.jsonl \
 npm run tauri dev
 # then click Rescan if the watcher has not picked it up yet
 ```
-
-## UI
-
-- **Live / History** session list (live ≈ new bytes ingested within the last ~30 minutes). Rescan / no-new-bytes touches do not revive History sessions.
-- Within each group, sessions are newest-first (`last_ingested_at`, then `ended_at` / `started_at`).
-- Session detail: name, system prompts, user prompts, skills, subagents, token usage chart, context usage chart (with compaction counts).
-- **Timeline replay**: play button on each session opens a separate view that animates prompts, skills, subagents, tokens, and context in timestamp order (variable speed + scrub). Visualization only — does not drive Claude or change live-session restore.
 
 ## Environment
 
