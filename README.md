@@ -2,8 +2,6 @@
 
 Desktop app (Tauri) that monitors **Claude Code** JSONL transcripts into a durable local SQLite store and shows session timeline, usage, and cost.
 
-![Heimdall session cost view](docs/images/heimdall-session.png)
-
 **Stack:** Tauri 2 + React / TypeScript + SQLite (rusqlite).
 
 ## Features
